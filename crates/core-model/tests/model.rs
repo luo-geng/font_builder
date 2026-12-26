@@ -1,0 +1,133 @@
+use core_model::{
+    ConflictPolicy, Project, TemplateCell, TemplateEntry, codepoint_key,
+};
+
+fn new_project(dir: &std::path::Path) -> Project {
+    Project::create(dir, "阿林的手写", "Alin Handwriting", "AlinHand").unwrap()
+}
+
+fn entry(p: &Project, page_index: u32, codepoints: &[char]) -> (String, TemplateEntry) {
+    (
+        format!("H1-20261226-{}-{:03}", &p.meta.project_id[..4], page_index),
+        TemplateEntry {
+            project_id: p.meta.project_id.clone(),
+            preset_id: "pen_a4".into(),
+            cols: 8,
+            rows: 10,
+            page_index,
+            cells: codepoints.iter().enumerate().map(|(i, ch)| TemplateCell {
+                row: (i / 8) as u16,
+                col: (i % 8) as u16,
+                codepoint: *ch as u32,
+            }).collect(),
+        },
+    )
+}
+
+fn item(ch: char, svg: &str, sha: &str, page: &str) -> core_model::ImportItem {
+    core_model::ImportItem {
+        ch,
+        svg: svg.to_string(),
+        source_pdf_sha256: sha.into(),
+        page_id: page.into(),
+        preset_id: "pen_a4".into(),
+        default_advance: 1000,
+    }
+}
+
+#[test]
+fn codepoint_roundtrip_and_fullwidth_distinct() {
+    assert_eq!(codepoint_key('中'), "U+4E2D");
+    assert_eq!(codepoint_key('A'), "U+0041");
+    assert_eq!(codepoint_key('，'), "U+FF0C");
+    assert_eq!(codepoint_key(','), "U+002C");
+    assert_ne!(codepoint_key('，'), codepoint_key(','));
+    for ch in ['A', '中', '，', ',', '𠀀'] {
+        assert_eq!(core_model::parse_codepoint_key(&codepoint_key(ch)), Some(ch));
+    }
+}
+
+#[test]
+fn template_map_append_only_and_atomic_backup_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = new_project(tmp.path());
+    let (id1, e1) = entry(&p, 1, &['中', '，']);
+    let (id2, e2) = entry(&p, 2, &['A']);
+
+    assert_eq!(p.append_template_pages(vec![(id1.clone(), e1.clone())]).unwrap(), vec![id1.clone()]);
+    // 同一内容重复提交是幂等的，不报错也不重复追加
+    assert!(p.append_template_pages(vec![(id1.clone(), e1.clone())]).unwrap().is_empty());
+    // 同 ID 不同内容被拒绝，且原映射不变
+    let (_, mut bad) = entry(&p, 1, &['坏']);
+    bad.page_index = 99;
+    assert!(p.append_template_pages(vec![(id1.clone(), bad)]).is_err());
+
+    p.append_template_pages(vec![(id2.clone(), e2)]).unwrap();
+    let map = p.load_template_map().unwrap();
+    assert_eq!(map.len(), 2);
+    assert_eq!(map[&id1].cells[0].ch(), Some('中'));
+
+    // 第二次写入已产生 .bak；人为把正式文件写坏后能自动从 .bak 恢复映射
+    let map_path = tmp.path().join("templates/template_map.json");
+    assert!(map_path.with_file_name("template_map.json.bak").exists());
+    std::fs::write(&map_path, b"{ broken").unwrap();
+    let recovered: core_model::TemplateMap = core_model::read_json(&map_path).unwrap();
+    assert_eq!(recovered.len(), 1, ".bak 是上一次写入前的快照，应包含第 1 页");
+    assert!(recovered.contains_key(&id1));
+}
+
+#[test]
+fn candidate_merge_policies_dedupe_and_preserve_adjustments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = new_project(tmp.path());
+
+    // 首次导入两个非重叠字
+    let s1 = p.merge_glyphs(
+        vec![item('中', "<svg>A</svg>", "sha1", "P1"), item('文', "<svg>W</svg>", "sha1", "P1")],
+        ConflictPolicy::KeepAsCandidate,
+    ).unwrap();
+    assert_eq!(s1.added_new, 2);
+
+    // 第二次导入重复字：默认保留为候选且不改变当前选用
+    let s2 = p.merge_glyphs(vec![item('中', "<svg>A2</svg>", "sha2", "P2")], ConflictPolicy::KeepAsCandidate).unwrap();
+    assert_eq!(s2.added_candidate, 1);
+    p.update_adjustment('中', Some(980), Some(25), Some(-12), Some(1.05)).unwrap();
+
+    let g1 = p.load_glyphs().unwrap();
+    let e = &g1[&codepoint_key('中')];
+    assert_eq!(e.candidates.len(), 2);
+    assert_eq!(e.candidates[0].id, e.active_id, "新增候选不应挤掉用户当前选用");
+
+    // 切换选用候选时，位置/比例微调保留
+    let second_id = e.candidates[1].id.clone();
+    assert!(p.set_active_candidate('中', &second_id).unwrap());
+    let e_after = p.load_glyphs().unwrap()[&codepoint_key('中')].clone();
+    assert_eq!(e_after.active_id, second_id);
+    assert_eq!((e_after.advance_width, e_after.offset_x, e_after.offset_y), (980, 25, -12));
+    assert!((e_after.scale - 1.05).abs() < 1e-6);
+
+    // 同一来源同一页重复导入：幂等跳过，不新增候选
+    let s_dup = p.merge_glyphs(vec![item('中', "<svg>A2</svg>", "sha2", "P2")], ConflictPolicy::KeepAsCandidate).unwrap();
+    assert_eq!(s_dup.skipped, 1);
+    assert_eq!(p.load_glyphs().unwrap()[&codepoint_key('中')].candidates.len(), 2);
+
+    // Skip 策略不动已有字
+    let s_skip = p.merge_glyphs(vec![item('中', "<svg>A3</svg>", "sha3", "P3")], ConflictPolicy::Skip).unwrap();
+    assert_eq!(s_skip.skipped, 1);
+    assert_eq!(p.load_glyphs().unwrap()[&codepoint_key('中')].candidates.len(), 2);
+
+    // Overwrite 策略替换候选并清理不再引用的旧 SVG 文件
+    let old_svgs: Vec<_> = e_after.candidates.iter().map(|c| tmp.path().join(&c.svg_path)).collect();
+    assert!(old_svgs.iter().all(|p| p.exists()));
+    let s_over = p.merge_glyphs(vec![item('中', "<svg>NEW</svg>", "sha4", "P4")], ConflictPolicy::Overwrite).unwrap();
+    assert_eq!(s_over.overwritten, 1);
+    assert!(old_svgs.iter().all(|p| !p.exists()), "被覆盖的旧 SVG 孤儿文件应被清理");
+    // 非重叠的「文」不受覆盖「中」影响
+    assert!(p.load_glyphs().unwrap().contains_key(&codepoint_key('文')));
+
+    // 空格显式登记字宽且无轮廓
+    p.ensure_space_glyph(500).unwrap();
+    let sp = &p.load_glyphs().unwrap()[&codepoint_key(' ')];
+    assert_eq!(sp.advance_width, 500);
+    assert!(sp.candidates.is_empty());
+}

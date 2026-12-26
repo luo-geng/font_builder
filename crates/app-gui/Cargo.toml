@@ -1,0 +1,28 @@
+[package]
+name = "app-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui-kit = "=1.1.0"
+core-model.workspace = true
+core-template.workspace = true
+core-vision.workspace = true
+core-vector.workspace = true
+core-font.workspace = true
+serde.workspace = true
+rayon.workspace = true
+image.workspace = true
+kurbo.workspace = true
+ttf-parser.workspace = true
+qrcode.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }
+tempfile.workspace = true
+
+[[bin]]
+name = "handwriting-font-studio"
+path = "src/main.rs"

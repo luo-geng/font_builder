@@ -1,0 +1,326 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use core_model::{Project, TemplateCell, TemplateEntry};
+use printpdf::{
+    BuiltinFont, Color, Line, LinePoint, Mm, Op, PaintMode, PdfDocument, PdfFontHandle, PdfPage,
+    PdfSaveOptions, Point, Polygon, PolygonRing, Pt, Rect, Rgb, TextItem, WindingOrder,
+};
+use qrcode::{EcLevel, QrCode};
+
+use crate::charset::{dedupe_writable, paginate_chars};
+use crate::ids::{encode_qr_payload, next_page_id};
+use crate::preset::{A4_H_MM, A4_W_MM, BOX_BORDER_MM, GUIDE_RGB, MmRect, Preset};
+
+/// 霞鹜文楷 v1.530（SIL OFL 1.1 + 附加许可，见 LICENSES/OFL-LXGWWenKai.txt）。
+/// 提示字只提取字形轮廓画成 PDF 矢量多边形，绝不嵌入字体文件，保证所有阅读器一致显示。
+pub const PROMPT_FONT_TTF: &[u8] = include_bytes!("../assets/LXGWWenKai-Regular.ttf");
+
+#[derive(Debug, Clone)]
+pub struct GeneratedBatch {
+    pub pdf_path: PathBuf,
+    pub page_ids: Vec<String>,
+    pub pages: usize,
+    pub chars: Vec<char>,
+}
+
+fn mm_to_pt(mm: f64) -> Pt { Pt((mm * 72.0 / 25.4) as f32) }
+fn mm_to_pt_f(mm: f64) -> f64 { mm * 72.0 / 25.4 }
+
+fn rect_top_left_to_pdf(r: &MmRect, mode: PaintMode) -> Rect {
+    Rect {
+        x: mm_to_pt(r.x),
+        y: mm_to_pt(A4_H_MM - r.y_top - r.h),
+        width: mm_to_pt(r.w),
+        height: mm_to_pt(r.h),
+        mode: Some(mode),
+        winding_order: Some(WindingOrder::NonZero),
+    }
+}
+
+fn rgb_color(rgb: (f32, f32, f32)) -> Color { Color::Rgb(Rgb::new(rgb.0, rgb.1, rgb.2, None)) }
+
+fn push_line(ops: &mut Vec<Op>, x1: f64, y1: f64, x2: f64, y2: f64) {
+    ops.push(Op::DrawLine {
+        line: Line {
+            points: vec![
+                LinePoint { p: Point { x: mm_to_pt(x1), y: mm_to_pt(A4_H_MM - y1) }, bezier: false },
+                LinePoint { p: Point { x: mm_to_pt(x2), y: mm_to_pt(A4_H_MM - y2) }, bezier: false },
+            ],
+            is_closed: false,
+        },
+    });
+}
+
+fn push_show_text(ops: &mut Vec<Op>, font: PdfFontHandle, size_pt: f32, x_pt: Pt, y_pt: Pt, text: String) {
+    ops.push(Op::StartTextSection);
+    ops.push(Op::SetFont { font, size: Pt(size_pt) });
+    ops.push(Op::SetTextCursor { pos: Point { x: x_pt, y: y_pt } });
+    ops.push(Op::ShowText { items: vec![TextItem::Text(text)] });
+    ops.push(Op::EndTextSection);
+}
+
+#[derive(Default)]
+struct OutlineCollector {
+    path: kurbo::BezPath,
+}
+
+impl ttf_parser::OutlineBuilder for OutlineCollector {
+    fn move_to(&mut self, x: f32, y: f32) { self.path.move_to((x as f64, y as f64)); }
+    fn line_to(&mut self, x: f32, y: f32) { self.path.line_to((x as f64, y as f64)); }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.path.quad_to((x1 as f64, y1 as f64), (x as f64, y as f64));
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.path.curve_to((x1 as f64, y1 as f64), (x2 as f64, y2 as f64), (x as f64, y as f64));
+    }
+    fn close(&mut self) { self.path.close_path(); }
+}
+
+/// 把字形轮廓转成 PDF Polygon 的多条闭合环（PDF 坐标 Y 向上：基线 y=0，向上为正）。
+/// 二次贝塞尔按精确升阶公式转为三次曲线；外框与内孔放同一 Polygon 用 NonZero 一次填充，保证字腔镂空。
+fn glyph_to_polygon(path: &kurbo::BezPath, scale_pt: f64) -> Polygon {
+    use kurbo::PathEl;
+    let map = |p: kurbo::Point| (p.x * scale_pt, p.y * scale_pt);
+    let lp = |xy: (f64, f64), bez: bool| LinePoint { p: Point { x: Pt(xy.0 as f32), y: Pt(xy.1 as f32) }, bezier: bez };
+
+    let mut rings: Vec<PolygonRing> = Vec::new();
+    let mut cur_ring: Vec<LinePoint> = Vec::new();
+    let mut cur_xy = (0.0f64, 0.0f64);
+
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                if cur_ring.len() >= 3 { rings.push(PolygonRing { points: std::mem::take(&mut cur_ring) }); } else { cur_ring.clear(); }
+                let xy = map(p);
+                cur_ring.push(lp(xy, false));
+                cur_xy = xy;
+            }
+            PathEl::LineTo(p) => {
+                let xy = map(p);
+                cur_ring.push(lp(xy, false));
+                cur_xy = xy;
+            }
+            PathEl::QuadTo(qc, p) => {
+                let q = map(qc);
+                let end = map(p);
+                let c1 = (cur_xy.0 + 2.0 / 3.0 * (q.0 - cur_xy.0), cur_xy.1 + 2.0 / 3.0 * (q.1 - cur_xy.1));
+                let c2 = (end.0 + 2.0 / 3.0 * (q.0 - end.0), end.1 + 2.0 / 3.0 * (q.1 - end.1));
+                cur_ring.push(lp(c1, true));
+                cur_ring.push(lp(c2, true));
+                cur_ring.push(lp(end, true));
+                cur_xy = end;
+            }
+            PathEl::CurveTo(c1, c2, p) => {
+                let q1 = map(c1);
+                let q2 = map(c2);
+                let end = map(p);
+                cur_ring.push(lp(q1, true));
+                cur_ring.push(lp(q2, true));
+                cur_ring.push(lp(end, true));
+                cur_xy = end;
+            }
+            PathEl::ClosePath => {
+                if cur_ring.len() >= 3 { rings.push(PolygonRing { points: std::mem::take(&mut cur_ring) }); } else { cur_ring.clear(); }
+            }
+        }
+    }
+    if cur_ring.len() >= 3 { rings.push(PolygonRing { points: cur_ring }); }
+    Polygon { rings, mode: PaintMode::Fill, winding_order: WindingOrder::NonZero }
+}
+
+fn push_qr_ops(ops: &mut Vec<Op>, qr: &QrCode, rect: &MmRect) {
+    let modules = qr.width();
+    let module_mm = rect.w / modules as f64;
+    ops.push(Op::SetFillColor { col: rgb_color((0.0, 0.0, 0.0)) });
+    for y in 0..modules {
+        let mut x = 0;
+        while x < modules {
+            if qr[(x, y)] != qrcode::Color::Dark {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < modules && qr[(x, y)] == qrcode::Color::Dark {
+                x += 1;
+            }
+            let bar = MmRect {
+                x: rect.x + start as f64 * module_mm,
+                y_top: rect.y_top + y as f64 * module_mm,
+                w: (x - start) as f64 * module_mm,
+                h: module_mm,
+            };
+            ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&bar, PaintMode::Fill) });
+        }
+    }
+}
+
+/// 纯内存生成多页字帖 PDF（提示字为矢量轮廓，页脚编号为标准 Helvetica，不嵌任何外部字体）。
+pub fn build_template_pdf_bytes(preset: &Preset, pages: &[(String, TemplateEntry)]) -> Result<Vec<u8>, String> {
+    let Some(first) = pages.first() else { return Err("字帖页数不能为空".to_string()) };
+    let project_id = &first.1.project_id;
+    let proj8 = project_id.get(..8).ok_or("project_id 格式错误")?.to_ascii_lowercase();
+    if pages.iter().any(|(_, e)| &e.project_id != project_id) {
+        return Err("同一份字帖 PDF 内不允许混入不同项目的页".to_string());
+    }
+
+    let face = ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).map_err(|e| format!("提示字体解析失败: {e:?}"))?;
+    let upem = face.units_per_em() as f64;
+    let scale_pt = (preset.prompt_em_mm * 72.0 / 25.4) / upem;
+
+    // 按字缓存局部基线处的多边形轮廓，跨格跨页复用
+    let mut glyph_cache: HashMap<char, Option<(Polygon, f64, f64)>> = HashMap::new();
+    for (_, entry) in pages {
+        for c in &entry.cells {
+            if let Some(ch) = c.ch() {
+                if !glyph_cache.contains_key(&ch) {
+                    let poly = face.glyph_index(ch).and_then(|gid| {
+                        let mut oc = OutlineCollector::default();
+                        face.outline_glyph(gid, &mut oc)?;
+                        let p = glyph_to_polygon(&oc.path, scale_pt);
+                        if p.rings.is_empty() { return None; }
+                        // 局部 PDF y 向上坐标系中的最低点（墨迹最下缘）和横向中心
+                        let mut min_y = f32::INFINITY;
+                        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+                        for r in &p.rings {
+                            for lp in &r.points {
+                                min_y = min_y.min(lp.p.y.0);
+                                min_x = min_x.min(lp.p.x.0);
+                                max_x = max_x.max(lp.p.x.0);
+                            }
+                        }
+                        let cx_local = ((min_x + max_x) as f64) / 2.0;
+                        Some((p, min_y as f64, cx_local))
+                    });
+                    glyph_cache.insert(ch, poly);
+                }
+            }
+        }
+    }
+
+    let mut doc = PdfDocument::new("Handwritten Font Template");
+    let total_pages = pages.len() as u32;
+
+    let mut pdf_pages = Vec::with_capacity(pages.len());
+    for (idx, (page_id, entry)) in pages.iter().enumerate() {
+        let mut ops: Vec<Op> = Vec::new();
+
+        // 四角实心黑定位块
+        ops.push(Op::SetFillColor { col: rgb_color((0.0, 0.0, 0.0)) });
+        for mr in preset.marker_rects_mm() {
+            ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&mr, PaintMode::Fill) });
+        }
+
+        // 书写框：浅青参考线 + 黑框
+        for c in &entry.cells {
+            let (row, col) = (c.row, c.col);
+            let b = preset.box_rect_mm(row, col);
+            ops.push(Op::SetOutlineColor { col: rgb_color(GUIDE_RGB) });
+            ops.push(Op::SetOutlineThickness { pt: mm_to_pt(0.25) });
+            let pad = preset.inner_inset_mm() * 0.5;
+            push_line(&mut ops, b.x + pad, b.y_top + b.h * 0.5, b.right() - pad, b.y_top + b.h * 0.5);
+            let base_y = preset.baseline_y_top_mm(row, col);
+            push_line(&mut ops, b.x + pad, base_y, b.right() - pad, base_y);
+            push_line(&mut ops, b.cx(), b.y_top + pad, b.cx(), b.bottom() - pad);
+
+            ops.push(Op::SetOutlineColor { col: rgb_color((0.08, 0.08, 0.08)) });
+            ops.push(Op::SetOutlineThickness { pt: mm_to_pt(BOX_BORDER_MM) });
+            ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&b, PaintMode::Stroke) });
+        }
+
+        // 提示字：矢量填充轮廓（深墨色，水平按 advance 居中在书写框上方，阅读器零依赖）
+        ops.push(Op::SetFillColor { col: rgb_color((0.14, 0.16, 0.18)) });
+        for c in &entry.cells {
+            let Some(ch) = c.ch() else { continue };
+            let Some(Some((poly, min_y_local, cx_local))) = glyph_cache.get(&ch) else { continue };
+            let b = preset.box_rect_mm(c.row, c.col);
+            // 提示字最下缘距方框顶线固定留 1.2mm 干净白间距（不依赖字体基线习惯，标点与汉字都整齐对齐）
+            let bottom_y_top_mm = b.y_top - 1.2;
+            let target_bottom_pt = mm_to_pt_f(A4_H_MM - bottom_y_top_mm) as f32;
+            let offset_x = mm_to_pt_f(b.cx()) as f32 - *cx_local as f32;
+            let offset_y = target_bottom_pt - *min_y_local as f32;
+
+            let mut placed = poly.clone();
+            for ring in &mut placed.rings {
+                for p in &mut ring.points {
+                    p.p.x = Pt(p.p.x.0 + offset_x);
+                    p.p.y = Pt(p.p.y.0 + offset_y);
+                }
+            }
+            ops.push(Op::DrawPolygon { polygon: placed });
+        }
+
+        // 页脚 QR 与人眼可读编号
+        let payload = encode_qr_payload(&proj8, page_id);
+        let qr = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M)
+            .map_err(|e| format!("QR 编码失败: {e:?}"))?;
+        let qr_rect = preset.qr_rect_mm();
+        push_qr_ops(&mut ops, &qr, &qr_rect);
+
+        ops.push(Op::SetFillColor { col: rgb_color((0.1, 0.1, 0.1)) });
+        push_show_text(
+            &mut ops, PdfFontHandle::Builtin(BuiltinFont::Helvetica), 11.0,
+            mm_to_pt(qr_rect.right() + 7.0), mm_to_pt(A4_H_MM - 275.0), page_id.clone(),
+        );
+        push_show_text(
+            &mut ops, PdfFontHandle::Builtin(BuiltinFont::Helvetica), 9.5,
+            mm_to_pt(qr_rect.right() + 7.0), mm_to_pt(A4_H_MM - 284.0),
+            format!("Sheet {} / {}", idx + 1, total_pages),
+        );
+
+        pdf_pages.push(PdfPage::new(Mm(A4_W_MM as f32), Mm(A4_H_MM as f32), ops));
+    }
+
+    let opts = PdfSaveOptions { optimize: true, subset_fonts: false, secure: true, image_optimization: None };
+    Ok(doc.with_pages(pdf_pages).save(&opts, &mut Vec::new()))
+}
+
+/// 生成字帖并持久化到项目：先原子追加 `template_map.json` 再写 PDF，已打印的纸永不丢映射。
+pub fn generate_template_pdf(
+    project: &Project,
+    preset: &Preset,
+    input_chars: &[char],
+    output_pdf_path: &Path,
+) -> Result<GeneratedBatch, String> {
+    let chars = dedupe_writable(&input_chars.iter().collect::<String>());
+    if chars.is_empty() {
+        return Err("没有需要手写的字符（空格和控制字符不需要填在方格里）".to_string());
+    }
+
+    let template_map = project.load_template_map()?;
+    let yyyymmdd = core_model::now_stamp().0;
+    let pages_chars = paginate_chars(&chars, preset);
+
+    let mut entries_to_add = Vec::new();
+    let mut page_ids = Vec::new();
+    let mut working_map = template_map.clone();
+    for (idx, page_chars) in pages_chars.iter().enumerate() {
+        let pid = next_page_id(preset, &project.meta.project_id, &yyyymmdd, &working_map);
+        let cells: Vec<TemplateCell> = page_chars.iter().enumerate().map(|(i, ch)| TemplateCell {
+            row: (i / preset.cols as usize) as u16,
+            col: (i % preset.cols as usize) as u16,
+            codepoint: *ch as u32,
+        }).collect();
+        let entry = TemplateEntry {
+            project_id: project.meta.project_id.clone(),
+            preset_id: preset.id.to_string(),
+            cols: preset.cols,
+            rows: preset.rows,
+            page_index: (idx + 1) as u32,
+            cells,
+        };
+        working_map.insert(pid.clone(), entry.clone());
+        page_ids.push(pid.clone());
+        entries_to_add.push((pid, entry));
+    }
+
+    let pdf_bytes = build_template_pdf_bytes(preset, &entries_to_add)?;
+    project.append_template_pages(entries_to_add)?;
+
+    if let Some(parent) = output_pdf_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    core_model::atomic_write(output_pdf_path, &pdf_bytes).map_err(|e| format!("写入 PDF 失败: {e}"))?;
+
+    Ok(GeneratedBatch { pdf_path: output_pdf_path.to_path_buf(), page_ids, pages: pages_chars.len(), chars })
+}

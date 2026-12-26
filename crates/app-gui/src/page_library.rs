@@ -1,0 +1,253 @@
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::Arc;
+
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::slider::Slider;
+use gpui_kit::uniform_list;
+
+use core_model::{codepoint_key, parse_codepoint_key};
+
+use crate::logic::{Filter, Step, compute_missing, glyph_matches_filter};
+use crate::render_img::{render_hand_glyph_paper, render_typing_strip, rgba_to_render_image};
+use crate::studio::StudioApp;
+use crate::theme::{INK, MUTED, PINE, RULE, SHEET};
+use crate::ui_parts::*;
+
+#[derive(Clone)]
+struct CellUi {
+    ch: char,
+    done: bool,
+    multi: bool,
+    selected: bool,
+    thumb: Arc<RenderImage>,
+}
+
+impl StudioApp {
+    pub(crate) fn render_library_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let done_count = self.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
+        let target_count = self.target_chars.len();
+
+        let mut all_chars = self.target_chars.clone();
+        let mut seen: BTreeSet<char> = all_chars.iter().copied().collect();
+        let mut extra: Vec<char> = self.glyphs.keys().filter_map(|k| parse_codepoint_key(k)).collect();
+        extra.sort();
+        for ch in extra {
+            if seen.insert(ch) { all_chars.push(ch); }
+        }
+
+        let filtered: Vec<char> = all_chars.into_iter().filter(|ch| {
+            glyph_matches_filter(*ch, crate::logic::char_is_done(&self.glyphs, *ch), self.filter)
+        }).collect();
+
+        let filter_bar = Filter::ALL.into_iter().fold(div().flex().flex_wrap().gap_1(), |row, f| {
+            let selected = self.filter == f;
+            row.child(
+                if selected { Button::new(format!("filter-{}", f.label())).primary().label(f.label()) }
+                else { Button::new(format!("filter-{}", f.label())).outline().label(f.label()) }
+                    .on_click(cx.listener(move |this, _, _, cx| { this.filter = f; cx.notify(); })),
+            )
+        });
+
+        let filter_info = div().flex().flex_wrap().items_center().justify_between().gap_2().w_full()
+            .child(filter_bar)
+            .child(muted_text(format!("已写好 {done_count} 字{} · 当前 {} 格",
+                if target_count > 0 { format!(" / 目标 {target_count}") } else { String::new() }, filtered.len())));
+
+        let cols = if self.selected_char.is_some() { 5 } else { 8 };
+        let mut cells_ui: Vec<CellUi> = Vec::with_capacity(filtered.len());
+        for ch in &filtered {
+            let done = crate::logic::char_is_done(&self.glyphs, *ch);
+            let multi = self.glyphs.get(&codepoint_key(*ch)).map(|e| e.candidates.len() > 1).unwrap_or(false);
+            let selected = self.selected_char == Some(*ch);
+            let thumb = if done {
+                self.glyph_thumb(*ch, cx).unwrap_or_else(|| self.missing_thumb(*ch))
+            } else {
+                self.missing_thumb(*ch)
+            };
+            cells_ui.push(CellUi { ch: *ch, done, multi, selected, thumb });
+        }
+        let mut rows: Vec<Vec<CellUi>> = Vec::new();
+        for chunk in cells_ui.chunks(cols) { rows.push(chunk.to_vec()); }
+        let row_count = rows.len();
+        let weak = cx.weak_entity();
+
+        let grid: AnyElement = if self.project.is_none() {
+            paper_panel().child(body_text("还没有打开项目。点左侧「起名字」新建或打开项目。")).into_any_element()
+        } else if row_count == 0 {
+            paper_panel().flex().flex_col().items_center().justify_center().h(px(220.)).gap_3()
+                .child(body_text("这一类里暂时没有格子。"))
+                .child(outline_btn("btn-lib-go-print", "去印字帖或生成补字帖", false)
+                    .on_click(cx.listener(|this, _, _, cx| { this.step = Step::Print; cx.notify(); })))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h(px(140.)).bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p_2()
+                .child(
+                    uniform_list("glyph-uniform-list", row_count, move |range: Range<usize>, _w: &mut Window, _cx: &mut App| -> Vec<AnyElement> {
+                        let mut out = Vec::new();
+                        for r in range {
+                            if let Some(cells) = rows.get(r) {
+                                let mut row = div().flex().gap_2().items_center().w_full().h(px(104.));
+                                for c in cells {
+                                    let ch = c.ch;
+                                    let weak = weak.clone();
+                                    let border_hex = if c.selected { PINE } else { crate::theme::RULE };
+                                    let mut card = div()
+                                        .id(SharedString::from(format!("glyph-cell-{:04X}", ch as u32)))
+                                        .w(px(88.)).h(px(94.)).cursor_pointer()
+                                        .bg(rgb(SHEET)).rounded_sm().border_1()
+                                        .border_color(rgb(border_hex))
+                                        .flex().items_center().justify_center()
+                                        .child(img(c.thumb.clone()).w(px(82.)).h(px(82.)))
+                                        .on_click(move |_, window, app| {
+                                            let _ = weak.update(app, |this, cx| this.select_char(ch, window, cx));
+                                        });
+                                    if c.multi {
+                                        card = card.child(div().absolute().top(px(5.)).right(px(5.)).w(px(7.)).h(px(7.)).rounded_full().bg(rgb(PINE)));
+                                    }
+                                    if !c.done {
+                                        card = card.child(div().absolute().bottom(px(3.)).right(px(5.)).text_size(px(11.)).text_color(rgb(MUTED)).child("缺"));
+                                    }
+                                    row = row.child(card);
+                                }
+                                out.push(row.into_any_element());
+                            }
+                        }
+                        out
+                    }).size_full(),
+                )
+                .into_any_element()
+        };
+
+        let phrase = self.phrase_input.read(cx).value().to_string();
+        let missing = compute_missing(&phrase, &self.glyphs);
+        let vw: f32 = window.viewport_size().width.into();
+        // 精确扣除侧栏、内边距、右侧检查器、卡片内边距与右侧缺字栏宽，保证预览图不被裁切
+        let reserved = if self.selected_char.is_some() { 216.0 + 32.0 + 16.0 + 292.0 + 24.0 + 12.0 + 158.0 + 20.0 } else { 216.0 + 32.0 + 24.0 + 12.0 + 158.0 + 20.0 };
+        let strip_max_w = ((vw - reserved).max(260.0)) as u32;
+        let strip_key = format!("{}|{}|{}", phrase, self.glyphs_rev, strip_max_w);
+        if self.typing_strip_cache.as_ref().map(|(k, _, _, _)| k != &strip_key).unwrap_or(true) {
+            let mut entries = Vec::new();
+            for ch in phrase.chars() {
+                let (adv, ox, oy, sc) = self.current_adjust_for(ch, cx);
+                let bez = self.active_bez(ch);
+                entries.push((ch, bez, adv, ox, oy, sc));
+            }
+            let (img, _) = render_typing_strip(&entries, strip_max_w);
+            let (w, h) = (img.width(), img.height());
+            let arc = rgba_to_render_image(img);
+            self.typing_strip_cache = Some((strip_key, arc, w, h));
+        }
+        let (_, strip_arc, strip_w, strip_h) = self.typing_strip_cache.clone().unwrap();
+
+        let missing_label = if missing.is_empty() {
+            "这句话里的字都已经有了".to_string()
+        } else {
+            let preview: String = missing.iter().take(10).collect();
+            format!("还缺 {} 字：{}{}", missing.len(), preview, if missing.len() > 10 { "…" } else { "" })
+        };
+
+        let typing_bar = div()
+            .w_full().bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p_3()
+            .flex().flex_col().gap_2()
+            .child(
+                div().flex().items_center().gap_2()
+                    .child(div().text_size(px(14.)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child("打字试试"))
+                    .child(div().flex_1().min_w(px(0.)).child(Input::new(&self.phrase_input).id("input-phrase"))),
+            )
+            .child(
+                div().flex().items_center().justify_between().gap_3()
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden()
+                        .child(div().border_1().border_color(rgb(RULE)).rounded_sm()
+                            .child(img(strip_arc).w(px(strip_w as f32)).h(px(strip_h as f32)))))
+                    .child(
+                        div().w(px(158.)).flex_none().flex().flex_col().items_end().gap_2()
+                            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(missing_label))
+                            .child(primary_btn("btn-make-patch", "一键生成缺字补字", missing.is_empty() || self.busy || self.project.is_none())
+                                .on_click(cx.listener(|this, _, _, cx| this.make_patch_from_phrase(cx)))),
+                    ),
+            );
+
+        let left_col = div()
+            .flex_1().min_w(px(0.)).flex().flex_col().gap_3().min_h(px(0.))
+            .child(filter_info)
+            .child(grid)
+            .child(typing_bar);
+
+        let inspector: Option<AnyElement> = self.selected_char.map(|ch| self.render_inspector(ch, cx));
+
+        div().size_full().flex().gap_4().p(px(16.)).overflow_hidden().child(left_col).children(inspector).into_any_element()
+    }
+
+    fn render_inspector(&mut self, ch: char, cx: &mut Context<Self>) -> AnyElement {
+        let entry = self.glyphs.get(&codepoint_key(ch)).cloned();
+        let (adv, ox, oy, sc) = self.current_adjust_for(ch, cx);
+        let cand_list = entry.as_ref().map(|e| e.candidates.clone()).unwrap_or_default();
+        let active_id = entry.as_ref().map(|e| e.active_id.as_str()).unwrap_or("");
+        let key = format!("{:?}|{}|{}|{}|{}|{}|{}|{}", self.selected_char, active_id, adv, ox, oy, sc, self.glyphs_rev, cand_list.len());
+
+        let cached = self.inspector_cache.as_ref().and_then(|(k, arc)| if k == &key { Some(arc.clone()) } else { None });
+        let canvas_arc = cached.unwrap_or_else(|| {
+            let img = if let Some(bez) = self.active_bez(ch) {
+                render_hand_glyph_paper(&bez, adv, sc, ox, oy, 204, true, false)
+            } else {
+                crate::render_img::render_ref_glyph_in_box(ch, 204, [0xC4, 0xCF, 0xC9], 0.8)
+            };
+            let arc = rgba_to_render_image(img);
+            self.inspector_cache = Some((key, arc.clone()));
+            arc
+        });
+
+        let cand_row = cand_list.iter().enumerate().fold(div().flex().flex_wrap().gap_1(), |row, (idx, c)| {
+            let cid = c.id.clone();
+            let is_act = c.id == active_id;
+            row.child(
+                if is_act { Button::new(format!("cand-btn-{idx}")).primary().label(format!("第 {} 次", idx + 1)) }
+                else { Button::new(format!("cand-btn-{idx}")).outline().label(format!("第 {} 次", idx + 1)) }
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_candidate(ch, &cid, cx);
+                    })),
+            )
+        });
+
+        div()
+            .w(px(292.)).flex_none().bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p_3()
+            .flex().flex_col().gap_2()
+            .child(
+                div().flex().items_center().justify_between()
+                    .child(div().text_size(px(20.)).text_color(rgb(INK)).child(format!("「{ch}」")))
+                    .child(outline_btn("btn-close-inspector", "收起", false)
+                        .on_click(cx.listener(|this, _, _, cx| { this.selected_char = None; cx.notify(); }))),
+            )
+            .child(muted_text(format!("U+{:04X} · {} 种写法", ch as u32, cand_list.len())))
+            .child(cand_row)
+            .child(div().flex().justify_center()
+                .child(div().border_1().border_color(rgb(RULE)).rounded_sm()
+                    .child(img(canvas_arc).w(px(204.)).h(px(204.)))))
+            .child(slider_row("大小", format!("{:.0}%", sc * 100.0), &self.s_scale))
+            .child(slider_row("高低", format!("{}", oy), &self.s_offy))
+            .child(slider_row("左右位置", format!("{}", ox), &self.s_offx))
+            .child(slider_row("字间距", format!("{}", adv), &self.s_adv))
+            .child(muted_text("拖动实时预览，松手保存。"))
+            .child(div().flex().flex_wrap().gap_2()
+                .child(outline_btn("btn-reset-adjust", "恢复默认", false)
+                    .on_click(cx.listener(move |this, _, window, cx| this.reset_adjust_for(ch, window, cx))))
+                .child(primary_btn("btn-replace-image", "换一张图替换", self.busy || self.project.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.start_pick_replace_image(window, cx)))),
+            )
+            .into_any_element()
+    }
+}
+
+fn slider_row(label: &str, val: String, state: &Entity<gpui_kit::component::slider::SliderState>) -> Div {
+    div().flex().flex_col().gap_1()
+        .child(
+            div().flex().justify_between()
+                .child(div().text_size(px(12.)).text_color(rgb(INK)).child(label.to_string()))
+                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(val)),
+        )
+        .child(Slider::new(state).w_full())
+}

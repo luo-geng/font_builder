@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-model",
+    "crates/core-template",
+    "crates/core-vision",
+    "crates/core-vector",
+    "crates/core-font",
+    "crates/app-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+core-model = { path = "crates/core-model" }
+core-template = { path = "crates/core-template" }
+core-vision = { path = "crates/core-vision" }
+core-vector = { path = "crates/core-vector" }
+core-font = { path = "crates/core-font" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+kurbo = "0.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rayon = "1"
+ttf-parser = "0.25"
+write-fonts = "0.56"
+visioncortex = "=0.9.3"
+printpdf = { version = "0.14", default-features = false, features = ["images", "jpeg"] }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+hayro = "0.10"
+rqrr = "0.11"
+svgtypes = "0.16"
+tempfile = "3"
+miniz_oxide = "0.8"
+smallvec = "1"
+
+# 控制 debug 符号体积，兼顾 IDE 断点行号与磁盘/链接开销
+[profile.dev]
+debug = 1
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 1
+

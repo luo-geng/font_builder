@@ -1,0 +1,17 @@
+[package]
+name = "core-vector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-model.workspace = true
+core-template.workspace = true
+thiserror.workspace = true
+image.workspace = true
+kurbo.workspace = true
+visioncortex.workspace = true
+svgtypes.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  core-tests:
+    name: 核心纯 Rust 测试 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml 固定 1.101.0，rustup 自动安装对应工具链
+      - name: Linux 安装 poppler-utils（提示字阅读器对照测试使用）
+        if: matrix.os == 'ubuntu-22.04'
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+      - name: 运行核心测试（无需 GPU / OpenCV）
+        run: cargo test -p core-model -p core-template -p core-vision -p core-vector -p core-font
+
+  gui-tests-linux:
+    name: Linux GUI 无头测试
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 GPUI Linux 编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libvulkan-dev pkg-config xvfb
+      - name: cargo test -p app-gui
+        run: cargo test -p app-gui

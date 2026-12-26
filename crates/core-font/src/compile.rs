@@ -1,0 +1,302 @@
+use std::collections::BTreeMap;
+
+use kurbo::{BezPath, Point};
+use write_fonts::types::{FWord, Fixed, GlyphId, NameId, Tag, UfWord, Version16Dot16};
+use write_fonts::{
+    FontBuilder, OffsetMarker,
+    tables::{
+        cmap::Cmap,
+        glyf::{Glyph, GlyfLocaBuilder, SimpleGlyph},
+        head::Head,
+        hhea::Hhea,
+        hmtx::{Hmtx, LongMetric},
+        loca::LocaFormat,
+        maxp::Maxp,
+        name::{Name, NameRecord},
+        os2::{Os2, SelectionFlags},
+        post::Post,
+    },
+};
+
+use crate::convert::{apply_adjustment, to_quadratic_bezpath};
+
+#[derive(Debug, Clone)]
+pub struct FontMetricsInput {
+    pub family_en: String,
+    pub family_zh: String,
+    pub ps_name: String,
+    pub units_per_em: u16,
+    pub ascender: i16,
+    pub descender: i16,
+}
+
+#[derive(Debug, Clone)]
+pub struct GlyphInput {
+    pub ch: char,
+    /// 已映射到 Y-up 字身坐标（基线 y=0）的轮廓；None 表示无轮廓字（如空格）。
+    pub outline: Option<BezPath>,
+    pub advance_width: u16,
+    pub offset_x: i16,
+    pub offset_y: i16,
+    pub scale: f32,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FontError {
+    #[error("字体名称或坐标超出 TTF 可表示范围: {0}")]
+    Bounds(String),
+    #[error("轮廓转换失败: {0}")]
+    Outline(String),
+    #[error("cmap 映射冲突: {0}")]
+    Cmap(String),
+    #[error("字体表编译失败: {0}")]
+    Build(String),
+}
+
+fn dot_notdef_outline() -> BezPath {
+    // 标准空心矩形框作 .notdef：外轮廓逆时针、内轮廓顺时针（非零环绕相消成空心）
+    let mut p = BezPath::new();
+    p.move_to(Point::new(60.0, 0.0));
+    p.line_to(Point::new(160.0, 0.0));
+    p.line_to(Point::new(160.0, 700.0));
+    p.line_to(Point::new(60.0, 700.0));
+    p.close_path();
+
+    p.move_to(Point::new(80.0, 20.0));
+    p.line_to(Point::new(80.0, 680.0));
+    p.line_to(Point::new(140.0, 680.0));
+    p.line_to(Point::new(140.0, 20.0));
+    p.close_path();
+    p
+}
+
+fn i16_checked(v: f64, what: &str) -> Result<i16, FontError> {
+    let r = v.round();
+    if r < i16::MIN as f64 || r > i16::MAX as f64 {
+        return Err(FontError::Bounds(format!("{what} 坐标 {r} 超出 i16 范围")));
+    }
+    Ok(r as i16)
+}
+
+fn u16_advance(v: u16) -> u16 { v.clamp(50, 32767) }
+
+/// 编译完整的 TrueType 字体字节流。
+/// 约定：Glyph ID 0 恒为 `.notdef`；U+0020 始终有字宽（无轮廓映射到空格 GID）；cmap 同时含 format 4 与 12。
+pub fn compile_ttf(metrics: &FontMetricsInput, glyphs: Vec<GlyphInput>) -> Result<Vec<u8>, FontError> {
+    let mut sorted = BTreeMap::<u32, GlyphInput>::new();
+    for g in glyphs {
+        sorted.insert(g.ch as u32, g);
+    }
+    // 始终确保半角空格在 cmap 与 hmtx 中（即使从未写过空格样本）
+    sorted.entry(' ' as u32).or_insert(GlyphInput {
+        ch: ' ', outline: None, advance_width: 500, offset_x: 0, offset_y: 0, scale: 1.0,
+    });
+
+    let mut builder = GlyfLocaBuilder::new();
+
+    // GID 0: .notdef
+    let nd_bez = to_quadratic_bezpath(&dot_notdef_outline(), 0.5);
+    let nd_simple = SimpleGlyph::from_bezpath(&nd_bez).map_err(|e| FontError::Outline(format!("{e:?}")))?;
+    builder.add_glyph(&Glyph::Simple(nd_simple.clone())).map_err(|e| FontError::Build(format!("{e:?}")))?;
+
+    let mut metrics_h: Vec<LongMetric> = vec![LongMetric::new(500, nd_simple.bbox.x_min)];
+    let mut cmap_map: Vec<(char, GlyphId)> = Vec::new();
+    let mut gids_sorted: Vec<u16> = Vec::new();
+
+    let mut max_points = nd_simple.contours.iter().map(|c| c.len()).sum::<usize>();
+    let mut max_contours = nd_simple.contours.len();
+    let mut bbox_union = nd_simple.bbox;
+    let mut min_lsb: i32 = nd_simple.bbox.x_min as i32;
+    let mut min_rsb: i32 = 500 - nd_simple.bbox.x_max as i32;
+    let mut max_x_extent: i32 = nd_simple.bbox.x_max as i32;
+    let mut max_adv = 500u16;
+    let mut adv_sum_nonzero = 500u32;
+    let mut adv_count_nonzero = 1u32;
+    let mut max_top_y = metrics.ascender as i32;
+    let mut min_bottom_y = metrics.descender as i32;
+
+    for (idx, (_, g)) in sorted.into_iter().enumerate() {
+        let gid_val = (idx + 1) as u32;
+        let gid = GlyphId::new(gid_val);
+        let adv = u16_advance(g.advance_width);
+
+        let glyph: Glyph = match &g.outline {
+            Some(bez) if !bez.elements().is_empty() => {
+                let adjusted = apply_adjustment(bez, adv, g.scale, g.offset_x, g.offset_y);
+                let qbez = to_quadratic_bezpath(&adjusted, 0.5);
+                if qbez.elements().is_empty() {
+                    Glyph::Empty
+                } else {
+                    let mut sg = SimpleGlyph::from_bezpath(&qbez).map_err(|e| FontError::Outline(format!("U+{:X}: {e:?}", g.ch as u32)))?;
+                    sg.overlaps = true;
+                    Glyph::Simple(sg)
+                }
+            }
+            _ => Glyph::Empty,
+        };
+
+        let (lsb, adv_out) = match glyph.bbox() {
+            Some(b) => {
+                let _ = i16_checked(b.y_max as f64, "y_max")?;
+                max_points = max_points.max(if let Glyph::Simple(sg) = &glyph { sg.contours.iter().map(|c| c.len()).sum() } else { 0 });
+                max_contours = max_contours.max(if let Glyph::Simple(sg) = &glyph { sg.contours.len() } else { 0 });
+                bbox_union = bbox_union.union(b);
+                min_lsb = min_lsb.min(b.x_min as i32);
+                min_rsb = min_rsb.min(adv as i32 - b.x_max as i32);
+                max_x_extent = max_x_extent.max(b.x_max as i32);
+                max_top_y = max_top_y.max(b.y_max as i32);
+                min_bottom_y = min_bottom_y.min(b.y_min as i32);
+                (b.x_min, adv)
+            }
+            None => (0, adv),
+        };
+
+        metrics_h.push(LongMetric::new(adv_out, lsb));
+        builder.add_glyph(&glyph).map_err(|e| FontError::Build(format!("GID {gid_val}: {e:?}")))?;
+        cmap_map.push((g.ch, gid));
+        gids_sorted.push(gid_val as u16);
+
+        max_adv = max_adv.max(adv_out);
+        if adv_out > 0 {
+            adv_sum_nonzero += adv_out as u32;
+            adv_count_nonzero += 1;
+        }
+    }
+
+    let num_glyphs = gids_sorted.len() + 1;
+    let (glyf, loca, loca_format) = builder.build();
+
+    // --- head ---
+    let mut head = Head::default();
+    head.units_per_em = metrics.units_per_em;
+    head.font_revision = Fixed::from_f64(1.0);
+    head.lowest_rec_ppem = 8;
+    head.x_min = bbox_union.x_min;
+    head.y_min = bbox_union.y_min;
+    head.x_max = bbox_union.x_max;
+    head.y_max = bbox_union.y_max;
+    head.index_to_loc_format = match loca_format {
+        LocaFormat::Short => 0,
+        LocaFormat::Long => 1,
+    };
+
+    // --- hhea ---
+    let hhea = Hhea {
+        ascender: FWord::new(metrics.ascender),
+        descender: FWord::new(metrics.descender),
+        line_gap: FWord::new(40),
+        advance_width_max: UfWord::new(max_adv),
+        min_left_side_bearing: FWord::new(min_lsb.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+        min_right_side_bearing: FWord::new(min_rsb.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+        x_max_extent: FWord::new(max_x_extent.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+        caret_slope_rise: 1,
+        caret_slope_run: 0,
+        caret_offset: 0,
+        number_of_h_metrics: num_glyphs as u16,
+    };
+
+    // --- maxp (1.0 版本需填写所有点/轮廓上限字段，供 macOS Font Book 预分配校验) ---
+    let mut maxp = Maxp::new(num_glyphs as u16);
+    maxp.max_points = Some(max_points.min(u16::MAX as usize) as u16);
+    maxp.max_contours = Some(max_contours.min(u16::MAX as usize) as u16);
+    maxp.max_composite_points = Some(0);
+    maxp.max_composite_contours = Some(0);
+    maxp.max_zones = Some(2);
+    maxp.max_twilight_points = Some(0);
+    maxp.max_storage = Some(0);
+    maxp.max_function_defs = Some(0);
+    maxp.max_instruction_defs = Some(0);
+    maxp.max_stack_elements = Some(0);
+    maxp.max_size_of_instructions = Some(0);
+    maxp.max_component_elements = Some(0);
+    maxp.max_component_depth = Some(0);
+
+    // --- OS/2 ---
+    let mut os2 = Os2::default();
+    os2.x_avg_char_width = (adv_sum_nonzero / adv_count_nonzero) as i16;
+    os2.us_weight_class = 400;
+    os2.us_width_class = 5;
+    os2.fs_type = 0; // Installable Embedding：用户可自由安装与嵌入
+    os2.y_strikeout_size = 50;
+    os2.y_strikeout_position = 300;
+    os2.panose_10 = [2, 0, 5, 3, 0, 0, 0, 0, 0, 0];
+    os2.ach_vend_id = Tag::new(b"HWFT");
+    os2.fs_selection = SelectionFlags::REGULAR;
+    let first_cp = cmap_map.first().map(|(c, _)| (*c as u32).min(0xFFFF) as u16).unwrap_or(32);
+    let last_cp = cmap_map.iter().map(|(c, _)| *c as u32).max().unwrap_or(32).min(0xFFFF) as u16;
+    os2.us_first_char_index = first_cp;
+    os2.us_last_char_index = last_cp;
+    os2.s_typo_ascender = metrics.ascender;
+    os2.s_typo_descender = metrics.descender;
+    os2.s_typo_line_gap = 40;
+    os2.us_win_ascent = (max_top_y.max(metrics.ascender as i32) as u32).min(u16::MAX as u32) as u16;
+    os2.us_win_descent = (-min_bottom_y.min(metrics.descender as i32) as u32).min(u16::MAX as u32) as u16;
+    os2.ul_code_page_range_1 = Some(0x0004_0001); // bit0 Latin1 + bit18 CP936 (GB2312 简体中文)
+    os2.ul_code_page_range_2 = Some(0);
+    os2.sx_height = Some(480);
+    os2.s_cap_height = Some(700);
+    os2.us_default_char = Some(0);
+    os2.us_break_char = Some(32);
+    os2.us_max_context = Some(1);
+
+    // --- name ---
+    let name = Name::new(build_name_records(metrics));
+
+    // --- post ---
+    let mut post = Post::default();
+    post.version = Version16Dot16::VERSION_3_0; // format 3：无 glyph name 表，现代 TTF 标准做法
+    post.italic_angle = Fixed::from_f64(0.0);
+    post.underline_position = FWord::new(-100);
+    post.underline_thickness = FWord::new(50);
+    post.num_glyphs = None;
+    post.glyph_name_index = None;
+    post.string_data = None;
+
+    let cmap = Cmap::from_mappings(cmap_map.iter().copied()).map_err(|e| FontError::Cmap(format!("{e:?}")))?;
+    let hmtx = Hmtx::new(metrics_h, Vec::new());
+
+    let mut fb = FontBuilder::new();
+    fb.add_table(&head).map_err(|e| FontError::Build(format!("head: {e:?}")))?
+        .add_table(&hhea).map_err(|e| FontError::Build(format!("hhea: {e:?}")))?
+        .add_table(&maxp).map_err(|e| FontError::Build(format!("maxp: {e:?}")))?
+        .add_table(&os2).map_err(|e| FontError::Build(format!("OS/2: {e:?}")))?
+        .add_table(&hmtx).map_err(|e| FontError::Build(format!("hmtx: {e:?}")))?
+        .add_table(&cmap).map_err(|e| FontError::Build(format!("cmap: {e:?}")))?
+        .add_table(&loca).map_err(|e| FontError::Build(format!("loca: {e:?}")))?
+        .add_table(&glyf).map_err(|e| FontError::Build(format!("glyf: {e:?}")))?
+        .add_table(&name).map_err(|e| FontError::Build(format!("name: {e:?}")))?
+        .add_table(&post).map_err(|e| FontError::Build(format!("post: {e:?}")))?;
+
+    Ok(fb.build())
+}
+
+fn push_name(v: &mut Vec<NameRecord>, platform: u16, enc: u16, lang: u16, id: NameId, text: &str) {
+    v.push(NameRecord::new(platform, enc, lang, id, OffsetMarker::new(text.to_string())));
+}
+
+fn build_name_records(m: &FontMetricsInput) -> Vec<NameRecord> {
+    let ps = if m.ps_name.is_ascii() && !m.ps_name.contains(' ') { m.ps_name.clone() } else { "HandwritingFont-Regular".into() };
+    let mac_en = if m.family_en.is_ascii() { m.family_en.as_str() } else { ps.split('-').next().unwrap_or("HandwritingFont") };
+    let mut v = Vec::new();
+
+    for (lang, fam, full) in [
+        (0x0409u16, m.family_en.as_str(), format!("{} Regular", m.family_en)),
+        (0x0804u16, m.family_zh.as_str(), format!("{} Regular", m.family_zh)),
+    ] {
+        push_name(&mut v, 3, 1, lang, NameId::FAMILY_NAME, fam);
+        push_name(&mut v, 3, 1, lang, NameId::SUBFAMILY_NAME, "Regular");
+        push_name(&mut v, 3, 1, lang, NameId::UNIQUE_ID, &format!("{ps};1.0"));
+        push_name(&mut v, 3, 1, lang, NameId::FULL_NAME, &full);
+        push_name(&mut v, 3, 1, lang, NameId::POSTSCRIPT_NAME, &ps);
+    }
+
+    // Mac (1,0) 用 ASCII/MacRoman 可编码字符串，避免中文转 MacRoman 失败
+    push_name(&mut v, 1, 0, 0, NameId::FAMILY_NAME, mac_en);
+    push_name(&mut v, 1, 0, 0, NameId::SUBFAMILY_NAME, "Regular");
+    push_name(&mut v, 1, 0, 0, NameId::FULL_NAME, &format!("{mac_en} Regular"));
+    push_name(&mut v, 1, 0, 0, NameId::POSTSCRIPT_NAME, &ps);
+
+    // write-fonts 要求按 (platform, encoding, language, name_id) 严格排序
+    v.sort_by_key(|r| (r.platform_id, r.encoding_id, r.language_id, r.name_id));
+    v
+}

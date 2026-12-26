@@ -1,0 +1,367 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui_kit::base::input::TextareaState;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
+use gpui_kit::*;
+use kurbo::BezPath;
+
+use core_model::{
+    ConflictPolicy, GlyphEntry, Project, codepoint_key, sanitize_ps_name,
+};
+use core_template::{ascii_set, dedupe_writable, get_preset, hanzi_level1, zh_punctuation_set, Preset};
+
+use crate::logic::{
+    Filter, Step, safe_dir_name, target_chars_from_map,
+};
+
+#[derive(Clone)]
+pub enum AppModal {
+    ReplaceImage { image_path: PathBuf },
+}
+
+pub struct PendingPage {
+    pub pdf_page_index: usize,
+    pub included: bool,
+    pub preview: Option<Arc<RenderImage>>,
+    pub ok: Option<core_vision::PageOk>,
+    pub summary_text: String,
+}
+
+pub struct PendingBatch {
+    pub source_name: String,
+    pub source_sha256: String,
+    pub pages: Vec<PendingPage>,
+}
+
+pub struct StudioApp {
+    pub project: Option<Arc<Project>>,
+    pub glyphs: BTreeMap<String, GlyphEntry>,
+    pub target_chars: Vec<char>,
+    pub glyphs_rev: u64,
+
+    pub step: Step,
+    pub preset_id: String,
+    pub policy: ConflictPolicy,
+    pub filter: Filter,
+    pub selected_char: Option<char>,
+
+    pub status: Option<(String, bool)>,
+    pub busy: bool,
+    pub last_exported_pdf: Option<PathBuf>,
+    pub last_exported_font: Option<PathBuf>,
+    pub modal: Option<AppModal>,
+    pub show_help_overlay: bool,
+    /// 默认项目保存根目录覆盖（默认 ~/手写字体工坊）；测试传入临时目录保持环境干净。
+    pub projects_root_override: Option<PathBuf>,
+
+    pub import_batches: Vec<PendingBatch>,
+
+    pub name_zh: Entity<InputState>,
+    pub name_en: Entity<InputState>,
+    pub chars_input: Entity<TextareaState>,
+    pub phrase_input: Entity<InputState>,
+    pub replace_input: Entity<InputState>,
+
+    pub s_scale: Entity<SliderState>,
+    pub s_offx: Entity<SliderState>,
+    pub s_offy: Entity<SliderState>,
+    pub s_adv: Entity<SliderState>,
+    pub live_adjust: Option<(char, u16, i16, i16, f32)>,
+    /// 后台任务结束后需要同步滑块值的字符，在下次 render 拿到 Window 时执行。
+    pub pending_slider_sync: Option<char>,
+
+    _subscriptions: Vec<Subscription>,
+
+    thumb_cache: HashMap<String, Arc<RenderImage>>,
+    missing_thumb_cache: HashMap<char, Arc<RenderImage>>,
+    bez_cache: HashMap<String, Arc<BezPath>>,
+    pub print_schematic_cache: Option<(String, Arc<RenderImage>)>,
+    pub inspector_cache: Option<(String, Arc<RenderImage>)>,
+    pub typing_strip_cache: Option<(String, Arc<RenderImage>, u32, u32)>,
+}
+
+fn slider_single(v: &SliderValue) -> f32 {
+    match v { SliderValue::Single(x) => *x, SliderValue::Range(a, _) => *a }
+}
+
+pub fn starter_small_chars() -> Vec<char> {
+    dedupe_writable(&(ascii_set().into_iter().chain(hanzi_level1(26)).collect::<String>()))
+}
+
+pub fn starter_daily_chars() -> Vec<char> {
+    dedupe_writable(&(ascii_set().into_iter().chain(zh_punctuation_set()).chain(hanzi_level1(180)).collect::<String>()))
+}
+
+impl StudioApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let name_zh = cx.new(|cx| InputState::new(window, cx).placeholder("例如：阿林的日常手写").default_value("我的手写字"));
+        let name_en = cx.new(|cx| InputState::new(window, cx).placeholder("例如：Alin Handwriting").default_value("My Handwriting"));
+        let starter: String = starter_small_chars().into_iter().collect();
+        let chars_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("粘贴或输入想写的字（自动去重，空格无需手写）").default_value(starter).rows(5));
+        let phrase_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入一句话试试你的笔迹……").default_value("山河故人，来日方长。"));
+        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入 1 个字符确认"));
+
+        let s_scale = cx.new(|_| SliderState::new().min(0.5).max(1.6).step(0.01).default_value(1.0f32));
+        let s_offx = cx.new(|_| SliderState::new().min(-200.0).max(200.0).step(5.0).default_value(0.0f32));
+        let s_offy = cx.new(|_| SliderState::new().min(-200.0).max(200.0).step(5.0).default_value(0.0f32));
+        let s_adv = cx.new(|_| SliderState::new().min(200.0).max(1500.0).step(10.0).default_value(500.0f32));
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(&chars_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| {
+            cx.notify();
+        }));
+        subscriptions.push(cx.subscribe(&phrase_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| {
+            cx.notify();
+        }));
+
+        for s in [&s_scale, &s_offx, &s_offy, &s_adv] {
+            subscriptions.push(cx.subscribe(s, |this: &mut Self, _e: Entity<SliderState>, ev: &SliderEvent, cx| {
+                let Some(ch) = this.selected_char else { return };
+                match ev {
+                    SliderEvent::Change(_) => {
+                        let (adv, ox, oy, sc) = this.slider_values(cx);
+                        this.live_adjust = Some((ch, adv, ox, oy, sc));
+                        this.glyphs_rev += 1;
+                        cx.notify();
+                    }
+                    SliderEvent::Release(_) => {
+                        this.persist_live_adjust(cx);
+                    }
+                }
+            }));
+        }
+
+        Self {
+            project: None,
+            glyphs: BTreeMap::new(),
+            target_chars: Vec::new(),
+            glyphs_rev: 0,
+            step: Step::Name,
+            preset_id: "pen_a4".to_string(),
+            policy: ConflictPolicy::KeepAsCandidate,
+            filter: Filter::All,
+            selected_char: None,
+            status: Some(("先做一小批字就能打出自己的笔迹，之后随时可以补字扩充。".into(), false)),
+            busy: false,
+            last_exported_pdf: None,
+            last_exported_font: None,
+            modal: None,
+            show_help_overlay: false,
+            projects_root_override: None,
+            import_batches: Vec::new(),
+            name_zh, name_en, chars_input, phrase_input, replace_input,
+            s_scale, s_offx, s_offy, s_adv,
+            live_adjust: None,
+            pending_slider_sync: None,
+            _subscriptions: subscriptions,
+            thumb_cache: HashMap::new(),
+            missing_thumb_cache: HashMap::new(),
+            bez_cache: HashMap::new(),
+            print_schematic_cache: None,
+            inspector_cache: None,
+            typing_strip_cache: None,
+        }
+    }
+
+    pub fn project(&self) -> Option<Arc<Project>> { self.project.clone() }
+
+    pub fn refresh_from_project(&mut self) {
+        if let Some(p) = &self.project {
+            self.glyphs = p.load_glyphs().unwrap_or_default();
+            self.target_chars = target_chars_from_map(&p.load_template_map().unwrap_or_default());
+        }
+        self.glyphs_rev += 1;
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.status = Some((msg.into(), is_error));
+        cx.notify();
+    }
+
+    pub fn open_project_at(&mut self, dir: &Path, cx: &mut Context<Self>) -> Result<(), String> {
+        let p = Project::open(dir)?;
+        let root_str = p.root.display().to_string();
+        self.project = Some(Arc::new(p));
+        self.glyphs = BTreeMap::new();
+        self.refresh_from_project();
+        self.import_batches.clear();
+        self.selected_char = None;
+        self.modal = None;
+        let done = self.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
+        self.step = if done > 0 { Step::Library } else { Step::Print };
+        self.status = Some((format!("已打开项目（目录 {root_str}）"), false));
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn create_project_at(&mut self, dir: &Path, initial_chars: Vec<char>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let fz = self.name_zh.read(cx).value().to_string();
+        let fe = self.name_en.read(cx).value().to_string();
+        let fz = if fz.trim().is_empty() { fe.clone() } else { fz };
+        let ps = sanitize_ps_name(if fe.trim().is_empty() { "MyHandwriting" } else { &fe });
+        let p = Project::create(dir, &fz, &fe, &ps)?;
+        self.project = Some(Arc::new(p));
+        self.glyphs = BTreeMap::new();
+        self.import_batches.clear();
+        self.selected_char = None;
+        self.refresh_from_project();
+        let text: String = initial_chars.into_iter().collect();
+        self.set_chars_text(text, window, cx);
+        self.preset_id = "pen_a4".to_string();
+        self.step = Step::Print;
+        self.status = Some(("项目已建好。确认右侧字帖纸样后，点「生成字帖 PDF」打印出来。".into(), false));
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn set_chars_text(&self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.chars_input.update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+
+    pub fn append_chars_to_input(&self, extra: &[char], window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.chars_input.read(cx).value().to_string();
+        let merged = dedupe_writable(&(cur + &extra.iter().collect::<String>()));
+        self.set_chars_text(merged.into_iter().collect(), window, cx);
+        cx.notify();
+    }
+
+    pub fn current_preset(&self) -> Preset {
+        get_preset(&self.preset_id).unwrap_or(core_template::preset::PEN_A4)
+    }
+
+    pub fn current_chars(&self, cx: &App) -> Vec<char> {
+        dedupe_writable(&self.chars_input.read(cx).value())
+    }
+
+    pub fn select_char(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_char = Some(ch);
+        self.live_adjust = None;
+        let (adv, ox, oy, sc) = self.stored_adjust_for(ch);
+        self.s_scale.update(cx, |s, cx| s.set_value(sc, window, cx));
+        self.s_offx.update(cx, |s, cx| s.set_value(ox as f32, window, cx));
+        self.s_offy.update(cx, |s, cx| s.set_value(oy as f32, window, cx));
+        self.s_adv.update(cx, |s, cx| s.set_value(adv as f32, window, cx));
+        cx.notify();
+    }
+
+    fn stored_adjust_for(&self, ch: char) -> (u16, i16, i16, f32) {
+        self.glyphs.get(&codepoint_key(ch)).map(|e| (e.advance_width, e.offset_x, e.offset_y, e.scale))
+            .unwrap_or_else(|| (core_vector::default_advance_fallback(ch), 0, 0, 1.0))
+    }
+
+    fn slider_values(&self, cx: &App) -> (u16, i16, i16, f32) {
+        let adv = slider_single(&self.s_adv.read(cx).value()).round() as u16;
+        let ox = slider_single(&self.s_offx.read(cx).value()).round() as i16;
+        let oy = slider_single(&self.s_offy.read(cx).value()).round() as i16;
+        let sc = slider_single(&self.s_scale.read(cx).value());
+        (adv, ox, oy, sc)
+    }
+
+    pub fn current_adjust_for(&self, ch: char, _cx: &App) -> (u16, i16, i16, f32) {
+        if let Some((lch, adv, ox, oy, sc)) = self.live_adjust {
+            if lch == ch { return (adv, ox, oy, sc); }
+        }
+        self.stored_adjust_for(ch)
+    }
+
+    pub fn persist_live_adjust(&mut self, cx: &mut Context<Self>) {
+        if let Some((ch, _, _, _, _)) = self.live_adjust {
+            if let Some(p) = &self.project {
+                let (adv, ox, oy, sc) = self.slider_values(cx);
+                let _ = p.update_adjustment(ch, Some(adv), Some(ox), Some(oy), Some(sc));
+            }
+            self.live_adjust = None;
+            self.refresh_from_project();
+            cx.notify();
+        }
+    }
+
+    pub fn reset_adjust_for(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &self.project {
+            let default_adv = core_vector::default_advance_fallback(ch);
+            let _ = p.update_adjustment(ch, Some(default_adv), Some(0), Some(0), Some(1.0));
+            self.refresh_from_project();
+        }
+        self.select_char(ch, window, cx);
+    }
+
+    pub fn switch_candidate(&mut self, ch: char, cand_id: &str, cx: &mut Context<Self>) {
+        if let Some(p) = &self.project {
+            let _ = p.set_active_candidate(ch, cand_id);
+            self.live_adjust = None;
+            self.refresh_from_project();
+            cx.notify();
+        }
+    }
+
+    pub fn active_bez(&mut self, ch: char) -> Option<Arc<BezPath>> {
+        let entry = self.glyphs.get(&codepoint_key(ch))?;
+        let cand = entry.active_candidate()?;
+        let key = cand.id.clone();
+        if let Some(b) = self.bez_cache.get(&key) { return Some(b.clone()); }
+        let root = self.project.as_ref()?.root.clone();
+        let bez = crate::render_img::load_candidate_bez(&root, cand)?;
+        if self.bez_cache.len() >= 2000 { self.bez_cache.clear(); }
+        self.bez_cache.insert(key, bez.clone());
+        Some(bez)
+    }
+
+    pub fn glyph_thumb(&mut self, ch: char, cx: &App) -> Option<Arc<RenderImage>> {
+        let entry = self.glyphs.get(&codepoint_key(ch))?;
+        let cand = entry.active_candidate()?;
+        let (adv, ox, oy, sc) = self.current_adjust_for(ch, cx);
+        let key = format!("{}|{adv}|{ox}|{oy}|{sc:.3}", cand.id);
+        if let Some(t) = self.thumb_cache.get(&key) { return Some(t.clone()); }
+        let bez = self.active_bez(ch)?;
+        let img = crate::render_img::render_hand_glyph_paper(&bez, adv, sc, ox, oy, 96, false, true);
+        let arc = crate::render_img::rgba_to_render_image(img);
+        if self.thumb_cache.len() >= 1500 { self.thumb_cache.clear(); }
+        self.thumb_cache.insert(key, arc.clone());
+        Some(arc)
+    }
+
+    pub fn missing_thumb(&mut self, ch: char) -> Arc<RenderImage> {
+        if let Some(t) = self.missing_thumb_cache.get(&ch) { return t.clone(); }
+        let img = crate::render_img::render_missing_thumb(ch);
+        let arc = crate::render_img::rgba_to_render_image(img);
+        if self.missing_thumb_cache.len() >= 2000 { self.missing_thumb_cache.clear(); }
+        self.missing_thumb_cache.insert(ch, arc.clone());
+        arc
+    }
+
+    pub(crate) fn spawn_bg<T: Send + 'static>(
+        &mut self,
+        label: &str,
+        job: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = true;
+        self.status = Some((label.to_string(), false));
+        cx.notify();
+        // 用 GPUI 原生后台执行器：真机走后台线程池不阻塞 UI；无头测试走测试调度器保持确定性时序
+        let bg_task = cx.background_executor().spawn(async move { job() });
+        let me = cx.entity();
+        cx.spawn(async move |_weak, acx: &mut AsyncApp| {
+            let res = bg_task.await;
+            me.update(acx, |this, cx| {
+                this.busy = false;
+                done(this, res, cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub fn default_dir_name(&self, cx: &App) -> String {
+        let zh = self.name_zh.read(cx).value().to_string();
+        let en = self.name_en.read(cx).value().to_string();
+        safe_dir_name(if zh.trim().is_empty() { &en } else { &zh })
+    }
+
+    pub fn phrase_input_text(&self, cx: &App) -> String {
+        self.phrase_input.read(cx).value().to_string()
+    }
+}

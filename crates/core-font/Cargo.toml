@@ -1,0 +1,19 @@
+[package]
+name = "core-font"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-model.workspace = true
+core-vector.workspace = true
+thiserror.workspace = true
+kurbo.workspace = true
+write-fonts.workspace = true
+
+[dev-dependencies]
+ttf-parser.workspace = true
+tempfile.workspace = true
+core-template.workspace = true
+core-vision.workspace = true
+image.workspace = true

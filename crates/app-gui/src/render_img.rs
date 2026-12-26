@@ -1,0 +1,295 @@
+//! 纯 Rust 渲染预览图并转成 GPUI 可显示的 RenderImage（预乘 alpha BGRA）。
+//! 预览直接复用 core-vector 的非零环绕光栅器，确保「所见即所得」，无需处理 GPUI lyon 路径 API。
+
+use std::sync::{Arc, OnceLock};
+
+use gpui_kit::{RenderImage};
+use image::{Rgba, RgbaImage};
+use kurbo::{Affine, BezPath, PathEl, Point, Rect};
+
+use core_font::apply_adjustment;
+use core_model::Candidate;
+use core_template::PROMPT_FONT_TTF;
+use core_vector::{render_bez_mask, svg_to_bez};
+
+pub fn rgba_to_render_image(mut img: RgbaImage) -> Arc<RenderImage> {
+    // GPUI RenderImage 约定为预乘 alpha 的 BGRA
+    for px in img.pixels_mut() {
+        let a = px.0[3] as u32;
+        let (r, g, b) = (
+            (px.0[0] as u32 * a / 255) as u8,
+            (px.0[1] as u32 * a / 255) as u8,
+            (px.0[2] as u32 * a / 255) as u8,
+        );
+        px.0 = [b, g, r, px.0[3]];
+    }
+    let frame = image::Frame::new(img);
+    Arc::new(RenderImage::new(smallvec::smallvec![frame]))
+}
+
+pub fn decode_png_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+    Some(rgba_to_render_image(img.into_rgba8()))
+}
+
+pub fn load_candidate_bez(project_root: &std::path::Path, cand: &Candidate) -> Option<Arc<BezPath>> {
+    let path = project_root.join(&cand.svg_path);
+    let svg = std::fs::read_to_string(path).ok()?;
+    svg_to_bez(&svg).ok().map(Arc::new)
+}
+
+fn blend_px(buf: &mut RgbaImage, x: u32, y: u32, color: [u8; 3], alpha: f64) {
+    if x >= buf.width() || y >= buf.height() || alpha <= 0.0 { return; }
+    let a = alpha.clamp(0.0, 1.0);
+    let dst = buf.get_pixel_mut(x, y);
+    for i in 0..3 {
+        dst.0[i] = (dst.0[i] as f64 * (1.0 - a) + color[i] as f64 * a).round() as u8;
+    }
+    // source-over alpha 合成：必须更新 alpha，否则透明底缩略图的笔迹 alpha 仍为 0 导致看不见
+    let out_a = a * 255.0 + dst.0[3] as f64 * (1.0 - a);
+    dst.0[3] = out_a.round().clamp(0.0, 255.0) as u8;
+}
+
+fn overlay_mask(buf: &mut RgbaImage, mask: &image::GrayImage, color: [u8; 3], strength: f64) {
+    blit_mask(buf, mask, 0, 0, color, strength);
+}
+
+/// 把二值掩码按目标左上角偏移贴到目标图上（只遍历掩码自身的像素，避免全画布扫描）。
+pub fn blit_mask(buf: &mut RgbaImage, mask: &image::GrayImage, dx: i32, dy: i32, color: [u8; 3], strength: f64) {
+    let (mw, mh) = mask.dimensions();
+    for my in 0..mh {
+        for mx in 0..mw {
+            if mask.get_pixel(mx, my).0[0] > 0 {
+                let tx = dx + mx as i32;
+                let ty = dy + my as i32;
+                if tx >= 0 && ty >= 0 {
+                    blend_px(buf, tx as u32, ty as u32, color, strength);
+                }
+            }
+        }
+    }
+}
+
+fn draw_hline(buf: &mut RgbaImage, y: i32, x0: i32, x1: i32, color: [u8; 3]) {
+    if y < 0 || y >= buf.height() as i32 { return; }
+    for x in x0.max(0)..x1.min(buf.width() as i32) {
+        buf.put_pixel(x as u32, y as u32, Rgba([color[0], color[1], color[2], 255]));
+    }
+}
+
+fn draw_vline(buf: &mut RgbaImage, x: i32, y0: i32, y1: i32, color: [u8; 3]) {
+    if x < 0 || x >= buf.width() as i32 { return; }
+    for y in y0.max(0)..y1.min(buf.height() as i32) {
+        buf.put_pixel(x as u32, y as u32, Rgba([color[0], color[1], color[2], 255]));
+    }
+}
+
+/// 在方形稿纸画布上按 em 坐标画用户字形（基线 y_em=0 在画布高度 82% 处）。
+pub fn render_hand_glyph_paper(
+    bez: &BezPath,
+    adv_width: u16,
+    scale: f32,
+    ox: i16,
+    oy: i16,
+    size: u32,
+    with_guides: bool,
+    transparent_bg: bool,
+) -> RgbaImage {
+    let mut buf = if transparent_bg {
+        RgbaImage::from_pixel(size, size, Rgba([255, 255, 255, 0]))
+    } else {
+        RgbaImage::from_pixel(size, size, Rgba([255, 255, 255, 255]))
+    };
+    let k = (size as f64) * 0.80 / 1000.0;
+    let tx = size as f64 / 2.0 - 500.0 * k;
+    let ty = size as f64 * 0.82; // y_em = 0 -> 画布像素 ty
+
+    if with_guides {
+        let cyan_soft = [0xC9, 0xEE, 0xF1];
+        let cyan_base = [0x8F, 0xD6, 0xDE];
+        draw_vline(&mut buf, (size / 2) as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.95) as i32, cyan_soft);
+        let mid_y = (ty - 400.0 * k).round() as i32;
+        draw_hline(&mut buf, mid_y, (size as f64 * 0.06) as i32, (size as f64 * 0.94) as i32, cyan_soft);
+        draw_hline(&mut buf, ty.round() as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.94) as i32, cyan_base);
+    }
+
+    let adjusted = apply_adjustment(bez, adv_width, scale, ox, oy);
+    let aff = Affine::new([k, 0.0, 0.0, -k, tx, ty]);
+    let mask = render_bez_mask(&adjusted, aff, size, size);
+    overlay_mask(&mut buf, &mask, [0x1E, 0x2A, 0x32], 1.0);
+    buf
+}
+
+struct RefGlyphCache {
+    faces: OnceLock<Option<ttf_parser::Face<'static>>>,
+    map: std::sync::Mutex<std::collections::HashMap<char, Option<(BezPath, Rect)>>>,
+}
+
+fn ref_cache() -> &'static RefGlyphCache {
+    static CACHE: OnceLock<RefGlyphCache> = OnceLock::new();
+    CACHE.get_or_init(|| RefGlyphCache {
+        faces: OnceLock::new(),
+        map: std::sync::Mutex::new(std::collections::HashMap::new()),
+    })
+}
+
+#[derive(Default)]
+struct OutlineToBez { bez: BezPath, cur: Point, start: Point }
+impl ttf_parser::OutlineBuilder for OutlineToBez {
+    fn move_to(&mut self, x: f32, y: f32) { let p = Point::new(x as f64, y as f64); self.bez.move_to(p); self.cur = p; self.start = p; }
+    fn line_to(&mut self, x: f32, y: f32) { let p = Point::new(x as f64, y as f64); self.bez.line_to(p); self.cur = p; }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (c, p) = (Point::new(x1 as f64, y1 as f64), Point::new(x as f64, y as f64));
+        self.bez.quad_to(c, p); self.cur = p;
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let c1 = Point::new(x1 as f64, y1 as f64); let c2 = Point::new(x2 as f64, y2 as f64); let p = Point::new(x as f64, y as f64);
+        self.bez.curve_to(c1, c2, p); self.cur = p;
+    }
+    fn close(&mut self) { self.bez.close_path(); self.cur = self.start; }
+}
+
+pub fn ref_glyph_bez(ch: char) -> Option<(BezPath, Rect)> {
+    if let Some(hit) = ref_cache().map.lock().ok().and_then(|m| m.get(&ch).cloned()) {
+        return hit;
+    }
+    let face = ref_cache().faces.get_or_init(|| ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).ok());
+    let res = face.as_ref().and_then(|f| {
+        let gid = f.glyph_index(ch)?;
+        let bb = f.glyph_bounding_box(gid)?;
+        let mut b = OutlineToBez::default();
+        f.outline_glyph(gid, &mut b)?;
+        Some((b.bez, Rect::new(bb.x_min as f64, bb.y_min as f64, bb.x_max as f64, bb.y_max as f64)))
+    });
+    if let Ok(mut m) = ref_cache().map.lock() {
+        m.insert(ch, res.clone());
+    }
+    res
+}
+
+/// 未写格子的浅灰参照字缩略图（仅 UI 提示用，绝不进入字体编译）。
+pub fn render_missing_thumb(ch: char) -> RgbaImage {
+    render_ref_glyph_in_box(ch, 96, [0xB8, 0xC6, 0xBF], 0.85)
+}
+
+pub fn render_ref_glyph_in_box(ch: char, size: u32, rgb_color: [u8; 3], alpha: f64) -> RgbaImage {
+    let mut buf = RgbaImage::from_pixel(size, size, Rgba([255, 255, 255, 0]));
+    if let Some((bez, b)) = ref_glyph_bez(ch) {
+        let upm = 1000.0;
+        let avail_h = size as f64 * 0.56;
+        let scale = (avail_h / (b.height().max(upm * 0.3))).min(size as f64 * 0.70 / b.width().max(1.0));
+        let cx = (b.x0 + b.x1) / 2.0;
+        let cy = (b.y0 + b.y1) / 2.0;
+        // 平移到画布中心
+        let aff = Affine::new([scale, 0.0, 0.0, -scale, size as f64 / 2.0 - cx * scale, size as f64 / 2.0 + cy * scale]);
+        let mask = render_bez_mask(&bez, aff, size, size);
+        overlay_mask(&mut buf, &mask, rgb_color, alpha);
+    }
+    buf
+}
+
+/// 打字试试实时排版条：把输入字符用当前笔迹绘制（缺字用浅灰参照字提示），超宽时自动两行排布。
+/// 返回 `(RGBA 图, 去重后的缺字列表)`。
+pub fn render_typing_strip(
+    items: &[(char, Option<Arc<BezPath>>, u16, i16, i16, f32)],
+    max_w: u32,
+) -> (RgbaImage, Vec<char>) {
+    let max_w = max_w.max(260);
+    let mut missing = Vec::new();
+    for (ch, b, _, _, _, _) in items {
+        if b.is_none() && !missing.contains(ch) && *ch != ' ' {
+            missing.push(*ch);
+        }
+    }
+
+    // 优先尝试一行放下：若缩小后字高仍清晰可读（>= 46px 行高对应字高）就用单行，否则用舒适字号排两行
+    let is_closing_punct = |ch: char| matches!(ch, '，' | '。' | '、' | '！' | '？' | '；' | '：' | ',' | '.' | '!' | '?' | ';' | ':' | ')' | '）');
+    let total_em: f64 = items.iter().map(|x| x.2 as f64).sum::<f64>().max(1000.0);
+    let one_line_k = ((max_w as f64 - 32.0) / total_em).min(0.12);
+    let mut scale_k = if one_line_k >= 0.056 {
+        one_line_k
+    } else {
+        ((max_w as f64 - 32.0) / (total_em * 0.52)).min(0.12).max(0.045)
+    };
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    for _attempt in 0..14 {
+        lines.clear();
+        let limit_w = (max_w as f64 - 32.0) / scale_k;
+        let mut cur_line = Vec::new();
+        let mut cur_w = 0.0;
+        for (i, (ch, _, adv, _, _, _)) in items.iter().enumerate() {
+            let a = *adv as f64;
+            if !cur_line.is_empty() && cur_w + a > limit_w && !is_closing_punct(*ch) {
+                lines.push(std::mem::take(&mut cur_line));
+                cur_w = 0.0;
+            }
+            cur_line.push(i);
+            cur_w += a;
+        }
+        if !cur_line.is_empty() { lines.push(cur_line); }
+        if lines.len() <= 2 { break; }
+        scale_k *= 0.86;
+    }
+
+    // 计算最长的实际行宽（像素），画布宽度贴合内容不强行拉宽
+    let line_px_w = |line: &Vec<usize>| -> f64 {
+        line.iter().map(|&i| items[i].2 as f64 * scale_k).sum()
+    };
+    let max_line_px = lines.iter().map(line_px_w).fold(0.0f64, f64::max);
+    let w = (max_line_px + 32.0).ceil() as u32 + 2;
+    let line_h = (1060.0 * scale_k).max(46.0);
+    let h = (lines.len().max(1) as f64 * line_h + 16.0).ceil() as u32;
+
+    let mut buf = RgbaImage::from_pixel(w, h, Rgba([255, 255, 255, 255]));
+
+    for (li, line) in lines.iter().enumerate() {
+        let base_y = 12.0 + li as f64 * line_h + 820.0 * scale_k;
+        draw_hline(&mut buf, base_y.round() as i32, 12, w as i32 - 12, [0xD9, 0xE1, 0xDC]);
+        let mut x_cursor: f64 = 16.0;
+        for &idx in line {
+            let (ch, bez_opt, adv, ox, oy, sc) = &items[idx];
+            if let Some(bez) = bez_opt {
+                let user = core_font::apply_adjustment(bez, *adv, *sc, *ox, *oy);
+                // 直接在局部方形小块光栅化再贴图，更快且无跨字叠影
+                let patch_s = (1000.0 * scale_k).ceil() as u32 + 16;
+                let base_in_patch = patch_s as f64 - 12.0 * scale_k;
+                let local = map_elements(&user, &|p| Point::new(8.0 + p.x * scale_k, base_in_patch - p.y * scale_k));
+                let mask = render_bez_mask(&local, Affine::IDENTITY, patch_s, patch_s);
+                let dst_x = (x_cursor - 8.0).round() as i32;
+                let dst_y = (base_y - base_in_patch).round() as i32;
+                blit_mask(&mut buf, &mask, dst_x, dst_y, [0x1E, 0x2A, 0x32], 1.0);
+            } else if *ch != ' ' {
+                if let Some((rbez, rb)) = ref_glyph_bez(*ch) {
+                    let rs = (760.0 * scale_k) / (rb.height().max(100.0));
+                    let cx = x_cursor + (*adv as f64 * scale_k) / 2.0;
+                    let gx_center = (rb.x0 + rb.x1) / 2.0;
+                    let local = map_translate_scale(&rbez, cx, base_y, rs, gx_center, rb.y0);
+                    let mask = render_bez_mask(&local, Affine::IDENTITY, w, h);
+                    overlay_mask(&mut buf, &mask, [0xB0, 0xBD, 0xB7], 0.9);
+                }
+            }
+            x_cursor += *adv as f64 * scale_k;
+        }
+    }
+
+    (buf, missing)
+}
+
+fn map_translate_scale(bez: &BezPath, cx: f64, base_y: f64, s: f64, gx_center: f64, glyph_y_min: f64) -> BezPath {
+    // 参照字底部略落在基线上方一点点，水平居中在字宽内
+    map_elements(bez, &|p| Point::new(cx + (p.x - gx_center) * s, base_y - (p.y - glyph_y_min) * s - 8.0 * s))
+}
+
+fn map_elements(src: &BezPath, f: &impl Fn(Point) -> Point) -> BezPath {
+    let mut out = BezPath::new();
+    for el in src.elements() {
+        match *el {
+            PathEl::MoveTo(p) => out.move_to(f(p)),
+            PathEl::LineTo(p) => out.line_to(f(p)),
+            PathEl::QuadTo(c, p) => out.quad_to(f(c), f(p)),
+            PathEl::CurveTo(c1, c2, p) => out.curve_to(f(c1), f(c2), f(p)),
+            PathEl::ClosePath => out.close_path(),
+        }
+    }
+    out
+}

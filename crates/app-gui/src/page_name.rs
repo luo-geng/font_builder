@@ -1,0 +1,185 @@
+use std::sync::{Arc, OnceLock};
+
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use gpui_kit::component::input::{Input, Textarea};
+use core_template::preset::PEN_A4;
+use core_template::all_presets;
+
+use crate::schematic::render_paper_detail;
+use crate::studio::StudioApp;
+use crate::theme::{INK, PINE, RULE, SHEET, SOFT_PINE_BG};
+use crate::ui_parts::*;
+
+fn sample_image() -> Arc<RenderImage> {
+    static SAMPLE: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    SAMPLE.get_or_init(|| {
+        let sample: Vec<char> = "山河故人日月星春夏秋冬风雨花".chars().collect();
+        render_paper_detail(&PEN_A4, &sample)
+    }).clone()
+}
+
+impl StudioApp {
+    pub(crate) fn render_name_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut left = div().flex().flex_col().gap_4().max_w(px(620.)).flex_1().min_w(px(0.)).id("name-left-scroll").overflow_y_scroll().pr(px(4.));
+
+        if self.project.is_none() {
+            left = left
+                .child(page_title("打印出来，写下你的字"))
+                .child(muted_text("选好要写的字印成字帖，写完用扫描仪扫成 PDF 导回来，就能打出自己的字体。全程在电脑本地完成，不需要联网。"))
+                .child(
+                    paper_panel()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(section_title("给你的字体起个名字"))
+                        .child(muted_text("中文名称（自己看着亲切的名字）"))
+                        .child(Input::new(&self.name_zh).id("input-name-zh"))
+                        .child(muted_text("英文或拼音名称（安装到电脑后显示的名称）"))
+                        .child(Input::new(&self.name_en).id("input-name-en"))
+                        .child(
+                            div().flex().flex_wrap().gap_3().pt_2()
+                                .child(primary_btn("btn-create-small", "新建：先写 120 字（约 16 分钟）", false)
+                                    .on_click(cx.listener(|this, _, window, cx| this.create_project_with_choice(false, window, cx))))
+                                .child(outline_btn("btn-create-daily", "日常一套约 300 字", false)
+                                    .on_click(cx.listener(|this, _, window, cx| this.create_project_with_choice(true, window, cx)))),
+                        )
+                        .child(
+                            div().pt_2()
+                                .child(outline_btn("btn-open-project", "打开已有的项目文件夹", false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_project_dialog(cx)))),
+                        ),
+                );
+        } else {
+            let proj = self.project.as_ref().unwrap();
+            let done = self.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
+            let target = self.target_chars.len();
+            let info = format!(
+                "中文名称：{}\n英文名称：{}\n项目位置：{}\n已写好 {} 个字{}",
+                proj.meta.family_zh, proj.meta.family_en, proj.root.display(), done,
+                if target > 0 { format!("，已生成字帖目标 {} 字", target) } else { "，还没有生成过字帖".into() },
+            );
+            left = left
+                .child(page_title("项目已经就位"))
+                .child(
+                    paper_panel().flex().flex_col().gap_3()
+                        .child(div().flex().flex_col().gap_2().children(info.lines().map(|l| div().text_size(px(13.)).text_color(rgb(0x1E2A32)).child(l.to_string())).collect::<Vec<_>>()))
+                        .child(
+                            div().flex().gap_3().pt_2()
+                                .child(primary_btn("btn-name-go-print", "去印字帖", false)
+                                    .on_click(cx.listener(|this, _, _, cx| { this.step = crate::logic::Step::Print; cx.notify(); })))
+                                .child(outline_btn("btn-name-go-lib", "去看字导出", false)
+                                    .on_click(cx.listener(|this, _, _, cx| { this.step = crate::logic::Step::Library; cx.notify(); })))
+                                .child(outline_btn("btn-name-switch", "打开另一个项目", false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_project_dialog(cx)))),
+                        ),
+                );
+        }
+
+        let right = div()
+            .w(px(348.)).flex_none()
+            .flex().flex_col().gap_3()
+            .child(section_title("一格纸长这样（局部放大）"))
+            .child(
+                div().w_full().bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p_3()
+                    .flex().justify_center()
+                    .child(img(sample_image()).w(px(308.))),
+            )
+            .child(muted_text("浅青横线是写字落笔的基线，提示字印在方框外上方，框内保持干净。"));
+
+        div().size_full().flex().gap_5().p(px(20.)).overflow_hidden().child(left).child(right).into_any_element()
+    }
+
+    pub(crate) fn render_print_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let preset = self.current_preset();
+        let chars = self.current_chars(cx);
+        let pages = if chars.is_empty() { 0 } else { (chars.len() + preset.capacity() - 1) / preset.capacity() };
+        let minutes = (chars.len() * 8 + 59) / 60;
+
+        let presets_row = all_presets().into_iter().fold(
+            div().flex().gap_3(),
+            |row, p| {
+                let selected = p.id == preset.id;
+                let desc = format!("每页 {} 格（{} 列 × {} 行）", p.capacity(), p.cols, p.rows);
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("preset-card-{}", p.id)))
+                        .flex_1().cursor_pointer()
+                        .bg(rgb(if selected { SOFT_PINE_BG } else { SHEET }))
+                        .border_1()
+                        .border_color(rgb(if selected { PINE } else { RULE }))
+                        .rounded_md().p_3()
+                        .flex().flex_col().gap_1()
+                        .child(div().text_size(px(14.)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child(p.label_zh))
+                        .child(muted_text(desc))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.preset_id = p.id.to_string();
+                            cx.notify();
+                        })),
+                )
+            },
+        );
+
+        let mut actions = div().flex().flex_wrap().gap_3().pt_1()
+            .child(primary_btn("btn-generate-pdf", "生成字帖 PDF", self.busy || self.project.is_none())
+                .on_click(cx.listener(|this, _, _, cx| this.generate_sheet_from_input(cx))));
+
+        if let Some(pdf) = self.last_exported_pdf.clone() {
+            let pdf_open = pdf.clone();
+            actions = actions
+                .child(outline_btn("btn-open-pdf", "打开 PDF 查看", false)
+                    .on_click(move |_, _, cx| cx.open_with_system(&pdf_open)))
+                .child(outline_btn("btn-reveal-pdf", "打开所在文件夹", false)
+                    .on_click(move |_, _, cx| cx.reveal_path(&pdf)))
+                .child(outline_btn("btn-go-import-after-print", "印好了，去收手迹", false)
+                    .on_click(cx.listener(|this, _, _, cx| { this.step = crate::logic::Step::Import; cx.notify(); })));
+        }
+
+        let left = div()
+            .flex_1().max_w(px(680.)).min_w(px(0.)).id("print-left-scroll").overflow_y_scroll().pr(px(4.0)).flex().flex_col().gap_4()
+            .child(page_title("选字，印字帖"))
+            .child(muted_text("把想写的字粘贴进来，或者点下面的快捷按钮加字。空格和控制字符不需要手写，会自动跳过。"))
+            .child(paper_panel().flex().flex_col().gap_3()
+                .child(div().id("chars-input-area").child(Textarea::new(&self.chars_input).h(px(120.))))
+                .child(div().flex().flex_wrap().gap_2()
+                    .child(outline_btn("qa-ascii", "加英文数字标点", false).on_click(cx.listener(|this, _, window, cx| this.append_chars_to_input(&core_template::ascii_set(), window, cx))))
+                    .child(outline_btn("qa-zhp", "加中文标点", false).on_click(cx.listener(|this, _, window, cx| this.append_chars_to_input(&core_template::zh_punctuation_set(), window, cx))))
+                    .child(outline_btn("qa-hz100", "加汉字 100", false).on_click(cx.listener(|this, _, window, cx| this.append_chars_to_input(&core_template::hanzi_level1(100), window, cx))))
+                    .child(outline_btn("qa-hz300", "加汉字 300", false).on_click(cx.listener(|this, _, window, cx| this.append_chars_to_input(&core_template::hanzi_level1(300), window, cx))))
+                    .child(outline_btn("qa-clear", "清空", false).on_click(cx.listener(|this, _, window, cx| this.set_chars_text(String::new(), window, cx)))),
+                )
+                .child(div().text_size(px(13.)).text_color(rgb(PINE)).child(
+                    format!("已选 {} 字（已自动去重） · 约 {} 页纸 · 慢慢写大约 {} 分钟", chars.len(), pages, minutes)
+                )),
+            )
+            .child(section_title("选一种格子纸"))
+            .child(presets_row)
+            .child(actions)
+            .child(paper_panel().flex().flex_col().gap_1()
+                .child(section_title("打印和扫描前看一眼"))
+                .child(muted_text("1. 四角黑块是电脑对齐用的，打印和裁剪时千万别裁掉；100% 或「适应页面」打印都可以被自动校正。"))
+                .child(muted_text("2. 字写在方框内、横基线附近，别压住黑色方框线；写错了不用涂改液，下一页或补字帖重写即可。"))
+                .child(muted_text("3. 扫描建议 300–600 DPI、灰度或彩色模式（尽量不要用 1-bit 黑白二值模式）。")),
+            );
+
+        let proj8 = self.project.as_ref().map(|p| p.meta.proj8()).unwrap_or_else(|| "demo0001".to_string());
+        let _ = &proj8;
+        let key = format!("{}|{}", preset.id, chars.iter().take(12).collect::<String>());
+        if self.print_schematic_cache.as_ref().map(|(k, _)| k != &key).unwrap_or(true) {
+            let img = render_paper_detail(&preset, &chars);
+            self.print_schematic_cache = Some((key, img));
+        }
+        let arc = self.print_schematic_cache.as_ref().unwrap().1.clone();
+
+        let right = div().w(px(336.)).flex_none().flex().flex_col().gap_3()
+            .child(section_title("格子细节（局部放大示意）"))
+            .child(
+                div().w_full().bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p_3()
+                    .flex().justify_center()
+                    .child(img(arc).max_w_full()),
+            )
+            .child(muted_text(format!("{}：实际整页 {} 列 × {} 行，四角印定位黑块、底部印二维码编号。", preset.label_zh, preset.cols, preset.rows)));
+
+        div().size_full().flex().gap_5().p(px(20.)).overflow_hidden().child(left).child(right).into_any_element()
+    }
+}
