@@ -1,4 +1,4 @@
-﻿# 统一的 Windows 打包脚本：调用 NSIS 生成安装器 setup.exe（不打 .zip）。
+﻿# 统一的 Windows 打包脚本：调用 NSIS 生成安装器 setup.exe（不打 .zip；默认管理员 UAC 安装到 C:\Program Files，所有用户可用）。
 # 用法（PowerShell）：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_windows.ps1 -Version v0.1.0
 # 前置依赖：先执行 cargo build --release -p app-gui --bin handwriting-font-studio，并安装 NSIS（winget install NSIS.NSIS）。

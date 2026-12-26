@@ -9,6 +9,7 @@
 !endif
 !define REPO_DIR "${REPO_ROOT}"
 !define REPO_URL "https://github.com/luo-geng/font_builder"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio"
 
 !ifndef VERSION
   !define VERSION "0.1.0"
@@ -19,8 +20,9 @@
 
 Name "${APP_NAME}"
 OutFile "${OUTFILE}"
-InstallDir "$LOCALAPPDATA\Programs\Handwriting Font Studio"
-RequestExecutionLevel user
+InstallDir "$PROGRAMFILES64\Handwriting Font Studio"
+RequestExecutionLevel admin
+SetRegView 64
 ShowInstDetails show
 
 !define MUI_ICON "${REPO_DIR}\assets\icon.ico"
@@ -41,6 +43,8 @@ ShowInstDetails show
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 Section "主程序" SecMain
+  ; 为所有用户安装：快捷方式与开始菜单写到公共位置（所有 Windows 账户可见）
+  SetShellVarContext all
   SetOutPath "$INSTDIR"
   File "${REPO_DIR}\target\release\${APP_EXE}"
   File "${REPO_DIR}\LICENSE"
@@ -57,18 +61,20 @@ Section "主程序" SecMain
   CreateShortcut "$SMPROGRAMS\手写字体工坊\手写字体工坊.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico" 0
   CreateShortcut "$DESKTOP\手写字体工坊.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico" 0
 
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio" "DisplayName" "${APP_NAME}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio" "Publisher" "骆庚"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio" "URLInfoAbout" "${REPO_URL}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio" "DisplayIcon" "$INSTDIR\icon.ico"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio" "UninstallString" '"$INSTDIR\uninstall.exe"'
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio" "NoModify" 1
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio" "NoRepair" 1
+  WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKLM "${UNINST_KEY}" "Publisher" "骆庚"
+  WriteRegStr HKLM "${UNINST_KEY}" "URLInfoAbout" "${REPO_URL}"
+  WriteRegStr HKLM "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\icon.ico"
+  WriteRegStr HKLM "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
+  WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
 Section "Uninstall"
+  SetShellVarContext all
+  SetRegView 64
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\README.md"
@@ -81,5 +87,5 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\手写字体工坊\手写字体工坊.lnk"
   RMDir "$SMPROGRAMS\手写字体工坊"
 
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio"
+  DeleteRegKey HKLM "${UNINST_KEY}"
 SectionEnd

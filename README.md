@@ -56,13 +56,13 @@
 
 开源版本在 GitHub Releases 提供（**只发安装包本身，不额外套 `.zip`**）：
 
-- **Windows**：`handwriting-font-studio-windows-x86_64-setup.exe`（NSIS 安装器：双击按向导安装，默认装在当前用户目录 `$LOCALAPPDATA\Programs` 下**不需要管理员权限**，自动建桌面与开始菜单快捷方式，可在控制面板/系统设置里卸载；卸载不会动你的字体项目文件夹）。
+- **Windows**：`handwriting-font-studio-windows-x86_64-setup.exe`（NSIS 安装器：双击弹出 **UAC 管理员授权**确认后，默认安装到 **`C:\Program Files\Handwriting Font Studio`**，**这台电脑上的所有 Windows 账户都能用**；向导里可改安装盘或目录，如改到 `D:\...` 仍需管理员权限。自动在公共桌面和开始菜单建快捷方式，可在「设置 → 应用」里卸载；卸载只删程序文件，不会动你的字体项目文件夹）。
 - **macOS**：`handwriting-font-studio-macos-arm64.dmg`（双击挂载后把「手写字体工坊」拖进「应用程序」文件夹即可；仅提供 Apple Silicon arm64 预编译包，Intel Mac 可用源码 `cargo build --release -p app-gui` 自行构建）。
 - **Linux**：`.deb`（Debian / Ubuntu，推荐 `sudo apt install ./handwriting-font-studio_<版本>_amd64.deb`）和 `.rpm`（Fedora / openSUSE / RHEL 等，`sudo dnf install ./handwriting-font-studio-*.rpm`），均含菜单启动项与图标，**不含 `.tar.gz`**。`.rpm` 在 Fedora/openSUSE 上如提示缺图形运行库，按提示安装对应 `libX11`、`libxkbcommon`、`libvulkan`、`fontconfig`、`freetype` 包即可。
 
 因为开源版本没有购买商业代码签名证书，首次打开时系统会有安全提示：
 
-- **Windows**：SmartScreen 蓝色提示页点击「更多信息」→「仍要运行」，然后正常走安装向导。
+- **Windows**：SmartScreen 蓝色提示页点击「更多信息」→「仍要运行」，接着 UAC 用户账户控制弹窗点「是」，然后正常走安装向导（默认 `C:\Program Files\Handwriting Font Studio`）。
 - **macOS**：拖进「应用程序」后首次打开如提示「无法验证开发者」，在「应用程序」里**右键图标选「打开」**；若仍被拦截，在终端执行一次：
   ```bash
   xattr -cr "/Applications/手写字体工坊.app"
