@@ -49,13 +49,23 @@ if ($nsisCmd) {
     $makensis = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 }
 if (-not $makensis) {
+    # 兜底递归搜索常见安装根目录（兼容 Chocolatey、便携包等非默认路径安装方式）
+    $searchRoots = @("C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS", "C:\tools", "$env:LOCALAPPDATA\Programs\NSIS")
+    foreach ($root in $searchRoots) {
+        if (Test-Path -LiteralPath $root) {
+            $found = Get-ChildItem -LiteralPath $root -Filter "makensis.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $makensis = $found.FullName; break }
+        }
+    }
+}
+if (-not $makensis) {
     throw "未找到 NSIS 编译器 makensis.exe。请先安装 NSIS：winget install NSIS.NSIS（或到 https://nsis.sourceforge.io/ 下载安装）"
 }
 
 $nsiScript = Join-Path $PSScriptRoot "installer_windows.nsi"
 Push-Location $repoRoot
 try {
-    & $makensis /V2 "/DVERSION=$ver" "/DOUTFILE=$outFull" "/DREPO_ROOT=$repoRoot" $nsiScript
+    & $makensis /V2 "/DVERSION=$ver" "/DOUTFILE=$outFull" "/DREPO_ROOT=$repoRoot" "/DBIN_FILE=$binPath" $nsiScript
     if ($LASTEXITCODE -ne 0) {
         throw "makensis 打包失败（退出码 $LASTEXITCODE）"
     }

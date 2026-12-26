@@ -48,9 +48,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libvulkan-dev pkg-config poppler-utils rpm
 
-      - name: 先跑核心测试把关
+      - name: 先跑核心测试把关（用 --release 编译以便与下一步 build --release 共用编译产物，省去 debug 重复编译）
         shell: bash
-        run: cargo test --target "$BUILD_TARGET" -p core-model -p core-template -p core-vision -p core-vector -p core-font
+        run: cargo test --release --target "$BUILD_TARGET" -p core-model -p core-template -p core-vision -p core-vector -p core-font
 
       - name: 编译 release 二进制
         shell: bash
@@ -62,6 +62,13 @@ jobs:
         env:
           REQUIRE_RPM: "1"
         run: bash scripts/package_linux.sh "target/$BUILD_TARGET/release/handwriting-font-studio" "$VERSION_RAW" dist-linux
+
+      - name: 安装 NSIS（windows-2025 镜像未预装 makensis，用自带 Chocolatey 安装）
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco 安装 NSIS 失败" }
 
       - name: 打包 Windows NSIS 安装器（setup.exe，不打 zip）
         if: matrix.target == 'x86_64-pc-windows-msvc'
@@ -87,7 +94,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.label }}
-          path: ${{ matrix.pkg_name }}
+          path: dist/${{ matrix.pkg_name }}
           if-no-files-found: error
 
   publish:

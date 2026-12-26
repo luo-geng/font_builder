@@ -9,6 +9,9 @@
   !define REPO_ROOT "${__DIR__}\.."
 !endif
 !define REPO_DIR "${REPO_ROOT}"
+!ifndef BIN_FILE
+  !define BIN_FILE "${REPO_DIR}\target\release\${APP_EXE}"
+!endif
 !define REPO_URL "https://github.com/luo-geng/font_builder"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\HandwritingFontStudio"
 
@@ -47,7 +50,7 @@ Section "主程序" SecMain
   ; 为所有用户安装：快捷方式与开始菜单写到公共位置（所有 Windows 账户可见）
   SetShellVarContext all
   SetOutPath "$INSTDIR"
-  File "${REPO_DIR}\target\release\${APP_EXE}"
+  File /oname=${APP_EXE} "${BIN_FILE}"
   File "${REPO_DIR}\LICENSE"
   File "${REPO_DIR}\README.md"
   File "${REPO_DIR}\assets\icon.ico"

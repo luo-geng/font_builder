@@ -155,7 +155,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_windows.ps1 
   git tag v0.1.0
   git push origin v0.1.0
   ```
-  `release.yml` 会在 `ubuntu-22.04`、`windows-latest`、`macos-latest` 三个 runner 上安装 Rust `stable`、先跑核心测试把关、编译 release、调用上述三个打包脚本，并把原始 `.dmg`、`-setup.exe`、`.deb`、`.rpm` 附到对应 GitHub Release 下（Release 页面上的附件就是原始安装包，不带 `.zip`；Actions 页面的 CI Artifact 下载容器是 GitHub 自己套的 zip 外壳，属正常现象）。
+  `release.yml` 会在 `ubuntu-22.04`、`windows-latest`、`macos-latest` 三个 runner 上并行安装 Rust `stable`、先用 `cargo test --release` 跑核心测试把关（与 release 编译共用编译产物，省去 debug 重复编译）、编译 release、调用上述三个打包脚本（Windows 镜像未预装 NSIS，流水线会自动用自带 Chocolatey 执行 `choco install nsis -y` 安装后再打包），并把原始 `.dmg`、`-setup.exe`、`.deb`、`.rpm` 附到对应 GitHub Release 下（Release 页面上的附件就是原始安装包，不带 `.zip`；Actions 页面的 CI Artifact 下载容器是 GitHub 自己套的 zip 外壳，属正常现象）。
 - 只想验证云端打包而不发 Release：在 GitHub 网页 **Actions → Release → Run workflow** 选分支手动触发（`workflow_dispatch`），`publish` 步骤只在 `v*` 标签时执行，所以手动触发只会构建并上传测试产物，不会创建 Release。
 
 图标源文件是 `assets/icon.svg`（松绿底上一张微斜练习纸、浅青基线与手写单层 `ɑ` 笔锋）。如果改了 `icon.svg`，用下面这条命令重新生成 PNG 和多尺寸 ICO（三平台共用，勿手改 PNG 导致不同步）：
