@@ -123,3 +123,5 @@
 - **本地预览打包**：开发机无 sudo 密码时，`target/syslibs/` 放置 `libxkbcommon-x11.so` 本地软链供链接；本地手测包在 `dist-local/`（已 gitignore，打包副本用 `strip` 去掉调试符号，避免 680MB 单文件）。
 
 - **字帖预设几何当前定版**：`pen_a4` = 8 列 × 9 行（72 格/页，书写框约 17mm 方形，提示条 6mm，提示字身 `prompt_em_mm=5.0mm`）；`brush_a4` = 4×5（提示条 8mm，字身 6.4mm）；`patch_a4` = 5×6（提示条 7mm，字身 5.4mm）。提示字可见性测试（`prompt_visibility.rs`）强制同时通过 hayro 和 Poppler `pdftoppm` 无 `Syntax Error` 渲染检查。
+
+- **安装包构建**：Linux 的 `.deb` / `.rpm` / `.tar.gz` 统一由 `scripts/package_linux.sh` 生成（CI 与本地共用同一脚本，CI 设 `REQUIRE_RPM=1` 并安装 `rpm` 包提供 `rpmbuild`）。预编译只提供 macOS arm64（Apple Silicon），**不打包 macOS Intel（x86_64-apple-darwin）**。

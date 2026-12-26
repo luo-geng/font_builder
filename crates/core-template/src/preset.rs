@@ -112,6 +112,17 @@ impl Preset {
         }
     }
 
+    /// 提示字目标放置区域（毫米，左上和尺寸）：固定 prompt_em_mm 缩放，墨迹下缘距方框顶线固定 1.2mm。
+    /// PDF 矢量绘制与界面局部示意图必须共用此函数，禁止另写按单字外框缩放的逻辑。
+    pub fn prompt_rect_mm(&self, row: u16, col: u16, ink_w_units: f64, ink_h_units: f64, upem: f64) -> MmRect {
+        let b = self.box_rect_mm(row, col);
+        let mm_per_unit = self.prompt_em_mm / upem;
+        let w_mm = ink_w_units * mm_per_unit;
+        let h_mm = ink_h_units * mm_per_unit;
+        let bottom_y_top = b.y_top - 1.2;
+        MmRect { x: b.cx() - w_mm / 2.0, y_top: bottom_y_top - h_mm, w: w_mm, h: h_mm }
+    }
+
     /// 避黑边框的方形内切框（切格与字身映射的实际工作区域）。
     pub fn inner_crop_mm(&self, row: u16, col: u16) -> MmRect {
         let b = self.box_rect_mm(row, col);

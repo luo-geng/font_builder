@@ -45,8 +45,8 @@
 
 开源版本在 GitHub Releases 提供：
 - Windows：`handwriting-font-studio-windows-x86_64.zip`
-- macOS：`handwriting-font-studio-macos-arm64.dmg`（Apple 芯片 M 系列）/ `...-x86_64.dmg`（Intel）
-- Linux：`handwriting-font-studio-linux-x86_64.tar.gz`
+- macOS：`handwriting-font-studio-macos-arm64.dmg`（仅提供 Apple 芯片 arm64 预编译包；Intel Mac 可用源码 `cargo build --release -p app-gui` 自行构建）
+- Linux（均含菜单启动项与图标）：`.deb`（Debian / Ubuntu，推荐 `sudo apt install ./handwriting-font-studio_<版本>_amd64.deb`）、`.rpm`（Fedora / RHEL 等，`sudo dnf install ./handwriting-font-studio-*.rpm`）、以及免安装 `.tar.gz`
 
 因为开源项目没有购买商业代码签名证书，首次打开时系统会有安全提示：
 
@@ -85,6 +85,7 @@
   ```
 - **运行 GUI 测试**：`cargo test -p app-gui`（包含 `gpui-kit` 无头窗口交互测试与模拟扫描全流程测试）。
 - **本地编译启动桌面软件**：`cargo run -p app-gui --bin handwriting-font-studio`。
+- **本地打 Linux 包**：`bash scripts/package_linux.sh target/release/handwriting-font-studio v0.1.0 dist-linux`（装了 `dpkg-deb` 就产 `.deb`，装了 `rpmbuild` 就同时产 `.rpm`，另附 `.tar.gz`；CI 设 `REQUIRE_RPM=1` 保证 rpm 必产）。
 - **开发期 FreeType 预览核查**（需 Python `Pillow` / `fontTools`）：
   ```bash
   python3 scripts/render_preview.py 你的字体.ttf 输出预览.png

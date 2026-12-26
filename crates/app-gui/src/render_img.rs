@@ -149,7 +149,7 @@ impl ttf_parser::OutlineBuilder for OutlineToBez {
     fn close(&mut self) { self.bez.close_path(); self.cur = self.start; }
 }
 
-fn ref_upem() -> f64 {
+pub fn ref_upem() -> f64 {
     ref_cache().faces.get_or_init(|| ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).ok())
         .as_ref().map(|f| f.units_per_em() as f64).unwrap_or(1000.0)
 }

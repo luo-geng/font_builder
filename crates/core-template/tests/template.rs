@@ -116,3 +116,29 @@ fn generates_small_pdf_and_append_only_ids() {
     let bytes = build_template_pdf_bytes(&pen, &[(b1.page_ids[0].clone(), entry)]).unwrap();
     assert!(bytes.starts_with(b"%PDF"));
 }
+
+
+#[test]
+fn prompt_rect_mm_fits_strictly_inside_header_strip() {
+    // 模拟多种极端标点/字母外框（双引号窄高、逗号低矮下伸、星号居中、括号高长、汉字大块）
+    let cases: [(f64, f64); 6] = [
+        (110.0, 290.0),   // 双引号等窄高字符
+        (130.0, 220.0),   // 逗号小外框
+        (420.0, 460.0),   // 星号
+        (250.0, 880.0),   // 括号高长下伸
+        (760.0, 840.0),   // 汉字常规外框
+        (400.0, 700.0),   // 字母 g/y 下伸
+    ];
+    for preset in all_presets() {
+        for row in [0, 1, preset.rows - 1] {
+            let b = preset.box_rect_mm(row, 0);
+            let slot_top = b.y_top - preset.header_h_mm;
+            for (iw, ih) in cases {
+                let r = preset.prompt_rect_mm(row, 0, iw, ih, 1000.0);
+                assert!(r.bottom() <= b.y_top - 1.19, "{} 提示字离框顶间距不足 1.2mm：bottom={} box_top={}", preset.id, r.bottom(), b.y_top);
+                assert!(r.y_top >= slot_top - 1e-6, "{} 提示字顶部超出本行提示槽：top={} slot_top={}", preset.id, r.y_top, slot_top);
+                assert!(r.x >= b.x - 1e-6 && r.right() <= b.right() + 1e-6, "提示字横向超出书写框范围");
+            }
+        }
+    }
+}

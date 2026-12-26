@@ -18,7 +18,6 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             label: linux-x86_64
-            pkg_name: handwriting-font-studio-linux-x86_64.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             label: windows-x86_64
@@ -27,10 +26,6 @@ jobs:
             target: aarch64-apple-darwin
             label: macos-arm64
             pkg_name: handwriting-font-studio-macos-arm64.dmg
-          - os: macos-13
-            target: x86_64-apple-darwin
-            label: macos-x86_64
-            pkg_name: handwriting-font-studio-macos-x86_64.dmg
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -45,7 +40,7 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libvulkan-dev pkg-config poppler-utils
+          sudo apt-get install -y libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libvulkan-dev pkg-config poppler-utils rpm
 
       - name: 先跑核心测试把关
         run: cargo test --target ${{ matrix.target }} -p core-model -p core-template -p core-vision -p core-vector -p core-font
@@ -53,25 +48,13 @@ jobs:
       - name: 编译 release 二进制
         run: cargo build --release --target ${{ matrix.target }} -p app-gui --bin handwriting-font-studio
 
-      - name: 打包 Linux tar.gz
+      - name: 打包 Linux deb / rpm / tar.gz
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
+        env:
+          REQUIRE_RPM: "1"
         run: |
-          mkdir -p dist/handwriting-font-studio/templates
-          cp target/${{ matrix.target }}/release/handwriting-font-studio dist/handwriting-font-studio/
-          cp LICENSE README.md dist/handwriting-font-studio/
-          mkdir -p dist/handwriting-font-studio/LICENSES
-          cp LICENSES/* dist/handwriting-font-studio/LICENSES/
-          cat > dist/handwriting-font-studio/handwriting-font-studio.desktop <<'DESKTOP'
-          [Desktop Entry]
-          Type=Application
-          Name=手写字体工坊
-          Name[en]=Handwriting Font Studio
-          Exec=handwriting-font-studio
-          Terminal=false
-          Categories=Graphics;
-          DESKTOP
-          tar -czf ${{ matrix.pkg_name }} -C dist handwriting-font-studio
+          bash scripts/package_linux.sh target/${{ matrix.target }}/release/handwriting-font-studio "${GITHUB_REF_NAME:-v0.1.0}" dist-linux
 
       - name: 打包 Windows zip
         if: matrix.target == 'x86_64-pc-windows-msvc'
@@ -84,7 +67,7 @@ jobs:
           Compress-Archive -Path dist/handwriting-font-studio -DestinationPath ${{ matrix.pkg_name }} -Force
 
       - name: 打包 macOS app + dmg（ad-hoc 签名供 Apple Silicon 运行）
-        if: startsWith(matrix.target, 'aarch64-apple') || startsWith(matrix.target, 'x86_64-apple')
+        if: matrix.target == 'aarch64-apple-darwin'
         shell: bash
         run: |
           APP="dist/手写字体工坊.app"
@@ -115,7 +98,16 @@ jobs:
           ln -s /Applications dmg_staging/Applications
           hdiutil create -volname "手写字体工坊" -srcfolder dmg_staging -ov -format UDZO "${{ matrix.pkg_name }}"
 
-      - name: 上传构建产物
+      - name: 上传 Linux 安装包（deb / rpm / tar.gz）
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: dist-linux/
+          if-no-files-found: error
+
+      - name: 上传 Windows / macOS 安装包
+        if: matrix.target != 'x86_64-unknown-linux-gnu'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.label }}

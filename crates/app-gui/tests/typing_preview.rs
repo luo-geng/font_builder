@@ -25,10 +25,9 @@ fn missing_punctuation_keeps_natural_small_size_and_baseline() {
         ('。', None, 1000u16, 0, 0, 1.0f32),
     ];
     let (img, missing) = render_typing_strip(&items, 600);
-    if let Ok(dir) = std::env::current_dir().map(|d| d.join("artifacts")) {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = img.save(dir.join("typing_punct_fixed_test.png"));
-    }
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = img.save(dir.join("typing_punct_fixed_test.png"));
     assert_eq!(missing, vec!['山', '，', '。']);
 
     let seg = |i: u32| ((16.0 + i as f64 * 1000.0 * scale_k) as u32, (16.0 + (i + 1) as f64 * 1000.0 * scale_k) as u32);

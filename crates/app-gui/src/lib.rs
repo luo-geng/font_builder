@@ -8,7 +8,7 @@ mod page_import;
 mod page_library;
 mod page_name;
 pub mod render_img;
-mod schematic;
+pub mod schematic;
 pub mod studio;
 pub mod theme;
 mod ui_parts;

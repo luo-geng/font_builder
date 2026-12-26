@@ -234,9 +234,9 @@ pub fn build_template_pdf_bytes(preset: &Preset, pages: &[(String, TemplateEntry
             let Some(ch) = c.ch() else { continue };
             let Some(Some((poly, min_y_local, cx_local))) = glyph_cache.get(&ch) else { continue };
             let b = preset.box_rect_mm(c.row, c.col);
-            // 提示字最下缘距方框顶线固定留 1.2mm 干净白间距（不依赖字体基线习惯，标点与汉字都整齐对齐）
-            let bottom_y_top_mm = b.y_top - 1.2;
-            let target_bottom_pt = mm_to_pt_f(A4_H_MM - bottom_y_top_mm) as f32;
+            // 公共公式：墨迹下缘距框顶固定 1.2mm，横向居中于书写框中心
+            let r_mm = preset.prompt_rect_mm(c.row, c.col, 0.0, 0.0, upem);
+            let target_bottom_pt = mm_to_pt_f(A4_H_MM - r_mm.bottom()) as f32;
             let offset_x = mm_to_pt_f(b.cx()) as f32 - *cx_local as f32;
             let offset_y = target_bottom_pt - *min_y_local as f32;
 
