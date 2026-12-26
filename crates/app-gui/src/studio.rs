@@ -233,11 +233,19 @@ impl StudioApp {
         self.chars_input.update(cx, |s, cx| s.set_value(text, window, cx));
     }
 
-    pub fn append_chars_to_input(&self, extra: &[char], window: &mut Window, cx: &mut Context<Self>) {
+    /// 快捷加字：从候选字池里挑未与输入框重复、也未在本地字库写过的新字追加进输入框。
+    /// 字池传完整字表（如 3500 字），limit 控制本次最多新加多少个（如 100 / 300），保证连续点击每次都往后加新字。
+    pub fn append_new_chars(&mut self, pool: &[char], limit: usize, window: &mut Window, cx: &mut Context<Self>) {
         let cur = self.chars_input.read(cx).value().to_string();
-        let merged = dedupe_writable(&(cur + &extra.iter().collect::<String>()));
+        let picked = crate::logic::pick_new_chars(pool, &cur, &self.glyphs, limit);
+        if picked.is_empty() {
+            self.set_status("没有可继续加的新字了：候选字都已经在你输入框里或字库里写过了。想补别的字可以直接粘贴或打字到输入框。", false, cx);
+            return;
+        }
+        let merged = dedupe_writable(&(cur + &picked.iter().collect::<String>()));
+        let added = picked.len();
         self.set_chars_text(merged.into_iter().collect(), window, cx);
-        cx.notify();
+        self.set_status(format!("新加了 {added} 个字（已自动跳过输入框里和字库中已有的字）。"), false, cx);
     }
 
     pub fn current_preset(&self) -> Preset {

@@ -108,6 +108,27 @@ pub fn unique_project_dir(save_dir: &Path, raw_name: &str) -> PathBuf {
     dir
 }
 
+/// 从候选字池里按顺序挑出「既不在输入框、也不在已写字库里」的前 `limit` 个新字。
+/// 供「加汉字 100 / 300」等快捷按钮使用：字池传完整 3500 字表，每次点击都会接着往后取新字，不再重复加前 100 个。
+pub fn pick_new_chars(
+    pool: &[char],
+    input_text: &str,
+    glyphs: &std::collections::BTreeMap<String, core_model::GlyphEntry>,
+    limit: usize,
+) -> Vec<char> {
+    let mut seen: std::collections::BTreeSet<char> = input_text.chars().collect();
+    let mut out = Vec::new();
+    for &ch in pool {
+        if out.len() >= limit { break; }
+        if !core_template::is_writable_char(ch) { continue; }
+        if seen.contains(&ch) { continue; }
+        if char_is_done(glyphs, ch) { continue; }
+        seen.insert(ch);
+        out.push(ch);
+    }
+    out
+}
+
 /// 示意图前 6 格优先挑汉字再补字母：如果前几个字符全是 !、" 等细标点，不同提示字体的差别看不出来。
 pub fn schematic_sample_chars(chars: &[char]) -> Vec<char> {
     let mut picked: Vec<char> = chars.iter().copied().filter(|c| is_cjk_ideograph(*c)).take(4).collect();
@@ -188,6 +209,36 @@ mod tests {
         let sample = schematic_sample_chars(&chars);
         assert_eq!(sample, "中山河口ab".chars().collect::<Vec<_>>());
         assert_eq!(sample.len(), 6);
+    }
+
+    #[test]
+    fn pick_new_chars_skips_input_and_written_library() {
+        let pool: Vec<char> = "的一是在不了有我最他她你".chars().collect();
+        let cand = core_model::Candidate {
+            id: "c1".into(), svg_path: "g/1.svg".into(),
+            source_pdf_sha256: "s".into(), page_id: "p".into(),
+            preset_id: "pen_a4".into(), imported_at: "2026".into(),
+        };
+        let mut glyphs = std::collections::BTreeMap::new();
+        // 「是」已经在本地字库里写过；「也」只有占位空候选不算写过
+        glyphs.insert(codepoint_key('是'), core_model::GlyphEntry {
+            active_id: "c1".into(), candidates: vec![cand], advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0,
+        });
+        glyphs.insert(codepoint_key('最'), core_model::GlyphEntry {
+            active_id: "c2".into(), candidates: vec![], advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0,
+        });
+
+        let first = pick_new_chars(&pool, "的一", &glyphs, 4);
+        assert_eq!(first, vec!['在', '不', '了', '有'], "应跳过输入框的『的一』和已写字库的『是』");
+
+        // 模拟把第一轮结果放进输入框后再点一次：必须接着往后取不重复的新字（空候选占位不算已写，'最' 可以加）
+        let input2: String = "的一在不有了".chars().collect();
+        let second = pick_new_chars(&pool, &input2, &glyphs, 4);
+        assert_eq!(second, vec!['我', '最', '他', '她']);
+
+        // 字池快用完时返回不足 limit 的剩余新字，不重复也不报错
+        let input3: String = "的一是在不有了我最他她".chars().collect();
+        assert_eq!(pick_new_chars(&pool, &input3, &glyphs, 4), vec!['你']);
     }
 }
 

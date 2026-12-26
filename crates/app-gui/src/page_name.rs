@@ -150,14 +150,27 @@ impl StudioApp {
         let left = div()
             .flex_1().max_w(px(680.)).min_w(px(0.)).id("print-left-scroll").overflow_y_scroll().pr(px(4.0)).flex().flex_col().gap_4()
             .child(page_title("选字，印字帖"))
-            .child(muted_text("把想写的字粘贴进来，或者点下面的快捷按钮加字。空格和控制字符不需要手写，会自动跳过。"))
+            .child(muted_text("把想写的字粘贴进来，或者点下面的快捷按钮加字（自动跳过输入框里和字库已写过的字，连点会接着往后加新字）。空格不需要手写。"))
             .child(paper_panel().flex().flex_col().gap_3()
                 .child(div().id("chars-input-area").child(Textarea::new(&self.chars_input).h(px(120.))))
                 .child(div().flex().flex_wrap().gap_2()
-                    .child(outline_btn("qa-ascii", "加英文数字标点", false).on_click(cx.listener(|this, _, window, cx| this.append_chars_to_input(&core_template::ascii_set(), window, cx))))
-                    .child(outline_btn("qa-zhp", "加中文标点", false).on_click(cx.listener(|this, _, window, cx| this.append_chars_to_input(&core_template::zh_punctuation_set(), window, cx))))
-                    .child(outline_btn("qa-hz100", "加汉字 100", false).on_click(cx.listener(|this, _, window, cx| this.append_chars_to_input(&core_template::hanzi_level1(100), window, cx))))
-                    .child(outline_btn("qa-hz300", "加汉字 300", false).on_click(cx.listener(|this, _, window, cx| this.append_chars_to_input(&core_template::hanzi_level1(300), window, cx))))
+                    .child(outline_btn("qa-ascii", "加英文数字标点", false).on_click(cx.listener(|this, _, window, cx| {
+                        let pool = core_template::ascii_set();
+                        let n = pool.len();
+                        this.append_new_chars(&pool, n, window, cx);
+                    })))
+                    .child(outline_btn("qa-zhp", "加中文标点", false).on_click(cx.listener(|this, _, window, cx| {
+                        let pool = core_template::zh_punctuation_set();
+                        let n = pool.len();
+                        this.append_new_chars(&pool, n, window, cx);
+                    })))
+                    .child(outline_btn("qa-hz100", "加汉字 100", false).on_click(cx.listener(|this, _, window, cx| {
+                        // 字池传完整 3500 字表，由方法跳过已选/已写的字后取前 100 个新字
+                        this.append_new_chars(&core_template::hanzi_level1_all(), 100, window, cx);
+                    })))
+                    .child(outline_btn("qa-hz300", "加汉字 300", false).on_click(cx.listener(|this, _, window, cx| {
+                        this.append_new_chars(&core_template::hanzi_level1_all(), 300, window, cx);
+                    })))
                     .child(outline_btn("qa-clear", "清空", false).on_click(cx.listener(|this, _, window, cx| this.set_chars_text(String::new(), window, cx)))),
                 )
                 .child(div().text_size(px(13.)).text_color(rgb(PINE)).child(
