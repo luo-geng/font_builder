@@ -3,6 +3,7 @@
 !include "MUI2.nsh"
 
 !define APP_NAME "手写字体工坊"
+!define INSTALL_DIR_NAME "HandwritingFontStudio"
 !define APP_EXE "handwriting-font-studio.exe"
 !ifndef REPO_ROOT
   !define REPO_ROOT "${__DIR__}\.."
@@ -20,7 +21,7 @@
 
 Name "${APP_NAME}"
 OutFile "${OUTFILE}"
-InstallDir "$PROGRAMFILES64\Handwriting Font Studio"
+InstallDir "$PROGRAMFILES64\${INSTALL_DIR_NAME}"
 RequestExecutionLevel admin
 SetRegView 64
 ShowInstDetails show
