@@ -113,7 +113,7 @@ fn generates_small_pdf_and_append_only_ids() {
     let pids: Vec<_> = map.keys().filter(|k| k.starts_with(&format!("{}-", brush.code))).cloned().collect();
     assert!(pids.is_empty());
     let entry = map[&b1.page_ids[0]].clone();
-    let bytes = build_template_pdf_bytes(&pen, &[(b1.page_ids[0].clone(), entry)]).unwrap();
+    let bytes = build_template_pdf_bytes(&pen, &[(b1.page_ids[0].clone(), entry)], None).unwrap();
     assert!(bytes.starts_with(b"%PDF"));
 }
 

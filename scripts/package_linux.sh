@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# 统一的 Linux 打包脚本：一次生成 .deb、.rpm（若环境有 rpmbuild）和免安装 .tar.gz。
+# 统一的 Linux 打包脚本：生成 .deb 与 .rpm（不含 .tar.gz）。
 # 用法：scripts/package_linux.sh <release二进制路径> <版本号或tag(如 v0.1.0)> <输出目录>
 # 环境变量：REQUIRE_RPM=1 时若没有 rpmbuild 则报错退出（CI 使用，防止悄悄漏掉 rpm 包）。
+# 兼容性说明：固定建议在 Ubuntu 22.04（glibc 2.35）构建，打出的二进制可在 Ubuntu 22.04+/24.04、
+# Debian 12（glibc 2.36）、Debian 13（glibc 2.41）上直接运行；不要改到 glibc 更新的机器上打包。
 set -euo pipefail
 
 BIN=${1:?"请传入二进制文件路径"}
 VER_RAW=${2:-"0.1.0"}
 OUT_DIR=${3:-"dist-linux"}
 VER=${VER_RAW#v}
-VER=$(printf '%s' "$VER" | tr -cd '0-9A-Za-z.+-~')
-[ -n "$VER" ] || VER="0.1.0"
+VER=$(printf '%s' "$VER" | tr -cd '0-9.')
+# deb/rpm 的版本号必须以「数字.数字」开头；workflow_dispatch 手动触发传入分支名（如 dev）时回退 0.1.0
+if ! printf '%s' "$VER" | grep -qE '^[0-9]+\.[0-9]+'; then VER="0.1.0"; fi
 [ -x "$BIN" ] || { echo "二进制不存在或不可执行: $BIN" >&2; exit 1; }
 
 NAME="handwriting-font-studio"
@@ -46,17 +49,9 @@ if [ -d "$REPO_ROOT/LICENSES" ]; then
   for lf in "$REPO_ROOT/LICENSES/"*; do [ -f "$lf" ] && cp "$lf" "$STAGE/usr/share/doc/$NAME/"; done || true
 fi
 
-# 1) 免安装 tar.gz（顶层带一个文件夹，解压不散落）
-PKG_TAR="$WORK/pkg/$NAME"
-mkdir -p "$PKG_TAR"
-cp -r "$STAGE/usr/bin/$NAME" "$PKG_TAR/$NAME"
-[ -f "$REPO_ROOT/LICENSE" ] && cp "$REPO_ROOT/LICENSE" "$PKG_TAR/"
-[ -f "$REPO_ROOT/README.md" ] && cp "$REPO_ROOT/README.md" "$PKG_TAR/"
-mkdir -p "$PKG_TAR/LICENSES" && cp "$STAGE/usr/share/doc/$NAME/"OFL* "$PKG_TAR/LICENSES/" 2>/dev/null || true
-tar -czf "$OUT_ABS/${NAME}-${VER}-linux-x86_64.tar.gz" -C "$WORK/pkg" "$NAME"
-echo "[OK] tar.gz: $OUT_ABS/${NAME}-${VER}-linux-x86_64.tar.gz"
+BUILT=0
 
-# 2) Debian/Ubuntu .deb 包
+# 1) Debian / Ubuntu .deb 包
 if command -v dpkg-deb >/dev/null 2>&1; then
   DEB_ROOT="$WORK/deb"
   mkdir -p "$DEB_ROOT/DEBIAN"
@@ -68,7 +63,8 @@ Version: $DEB_VER
 Section: graphics
 Priority: optional
 Architecture: amd64
-Maintainer: Handwriting Font Studio Contributors <luo-geng@users.noreply.github.com>
+Maintainer: 骆庚 <luo-geng@users.noreply.github.com>
+Homepage: https://github.com/luo-geng/font_builder
 Depends: libc6, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libfontconfig1, libfreetype6
 Description: Turn handwriting on paper into installable TTF fonts
  Local offline tool: print template sheets, write by hand, scan and export TTF fonts.
@@ -76,11 +72,12 @@ Description: Turn handwriting on paper into installable TTF fonts
 CONTROL
   dpkg-deb --build --root-owner-group "$DEB_ROOT" "$OUT_ABS/${NAME}_${VER}_amd64.deb" >/dev/null
   echo "[OK] deb: $OUT_ABS/${NAME}_${VER}_amd64.deb"
+  BUILT=$((BUILT + 1))
 else
   echo "[SKIP] 未安装 dpkg-deb，跳过 deb 打包" >&2
 fi
 
-# 3) RPM 包（Fedora / RHEL / openSUSE 等，用 rpmbuild 标准 spec 构建）
+# 2) RPM 包（Fedora / RHEL / openSUSE 等，用 rpmbuild 标准 spec 构建）
 if command -v rpmbuild >/dev/null 2>&1; then
   RPM_TOP="$WORK/rpmbuild"
   mkdir -p "$RPM_TOP"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
@@ -95,7 +92,7 @@ Name:           $NAME
 Version:        ${VER%%-*}
 Release:        1%{?dist}
 Summary:        Turn handwriting on paper into installable TTF fonts
-License:        Apache-2.0
+License:        MIT
 URL:            https://github.com/luo-geng/font_builder
 Source0:        $NAME-$VER.tar.gz
 BuildArch:      x86_64
@@ -127,23 +124,26 @@ cp -r usr/share/doc/$NAME/. %{buildroot}/usr/share/doc/$NAME/
 /usr/bin/$NAME
 /usr/share/applications/$NAME.desktop
 /usr/share/icons/hicolor/scalable/apps/$NAME.svg
-%dir /usr/share/doc/$NAME
-/usr/share/doc/$NAME/LICENSE
-/usr/share/doc/$NAME/README.md
-/usr/share/doc/$NAME/OFL-LXGWWenKai.txt
+/usr/share/doc/$NAME
 
 %changelog
-* Sat Dec 26 2026 Handwriting Font Studio Contributors - $VER-1
+* Sun Dec 27 2026 骆庚 - $VER-1
 - Release build
 SPEC_EOF
 
   rpmbuild --define "_topdir $RPM_TOP" -bb "$SPEC" >/dev/null
   find "$RPM_TOP/RPMS" -name '*.rpm' -exec cp {} "$OUT_ABS/" \;
   echo "[OK] rpm: 已输出到 $OUT_ABS"
+  BUILT=$((BUILT + 1))
 else
   if [ "${REQUIRE_RPM:-0}" = "1" ]; then
     echo "需要 rpmbuild 才能生成 rpm 包（Ubuntu/Debian 执行 sudo apt-get install -y rpm）" >&2
     exit 1
   fi
   echo "[SKIP] 未安装 rpmbuild（安装 rpm 包后本脚本即可生成 .rpm）" >&2
+fi
+
+if [ "$BUILT" -eq 0 ]; then
+  echo "未生成任何安装包：请在 Linux 上运行本脚本（需系统安装 dpkg 或 rpm/rpmbuild 工具）。" >&2
+  exit 1
 fi

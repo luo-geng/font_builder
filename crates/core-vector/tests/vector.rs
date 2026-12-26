@@ -128,3 +128,46 @@ fn svg_roundtrip_and_halfwidth_advance_consistent() {
     let bc = vc.bez_path.bounding_box();
     assert!((bc.x0 + bc.x1) / 2.0 > 400.0 && (bc.x0 + bc.x1) / 2.0 < 600.0);
 }
+
+#[test]
+fn photo_initial_layout_keeps_proportions_and_baseline_per_char() {
+    use core_vector::{photo_initial_layout, vectorize_photo_mask};
+
+    // 紧框正方形图里小点和汉字都占约 60% 画面高，落位函数必须把 '.' 摆成小点、'中' 摆成大字
+    let s = 250u32;
+    let mut mask = blank(s);
+    draw_ring(&mut mask, s / 5, s / 5, s * 3 / 5, s / 15);
+    let v = vectorize_photo_mask(&mask).unwrap();
+    assert!(v.non_empty);
+
+    let (adv_zh, b_zh) = {
+        let (p, adv) = photo_initial_layout('中', &v.bez_path);
+        (adv, p.bounding_box())
+    };
+    assert_eq!(adv_zh, 1000);
+    assert!((b_zh.height() - 760.0).abs() < 2.0, "汉字初值高度应接近 760，实测 {}", b_zh.height());
+    assert!(b_zh.y0.abs() < 1.0, "汉字初值底边应落在基线 y=0 附近，实测 y0={}", b_zh.y0);
+
+    let (p_dot, _) = photo_initial_layout('.', &v.bez_path);
+    let b_dot = p_dot.bounding_box();
+    assert!(b_dot.height() < 110.0 && b_dot.height() < b_zh.height() * 0.2, "句号初值不能被放大成大字: {}", b_dot.height());
+    assert!(b_dot.y0.abs() < 1.0, "句号底边应在基线上，实测 y0={}", b_dot.y0);
+
+    let (p_g, _) = photo_initial_layout('g', &v.bez_path);
+    let b_g = p_g.bounding_box();
+    assert!(b_g.y0 < -150.0 && b_g.y0 > -230.0, "字母 g 初值应下伸到基线以下，实测 y0={}", b_g.y0);
+    assert!((b_g.y1 - 470.0).abs() < 10.0, "字母 g 主体顶部应在 x 字高腰线附近，实测 y1={}", b_g.y1);
+
+    let (adv_o, b_o) = {
+        let (p, adv) = photo_initial_layout('o', &v.bez_path);
+        (adv, p.bounding_box())
+    };
+    assert!(adv_o < 1000 && adv_o > 300, "半角 o 初值字宽应为半角宽度，实测 {adv_o}");
+    assert!(b_o.y0.abs() < 1.0 && (b_o.y1 - 460.0).abs() < 3.0, "小写 o 初值应在基线与 x 腰线之间: {b_o:?}");
+
+    let (p_fw, adv_fw) = photo_initial_layout('，', &v.bez_path);
+    let (p_hw, adv_hw) = photo_initial_layout(',', &v.bez_path);
+    assert_eq!(adv_fw, 1000);
+    assert!(adv_hw < 400, "半角逗号字宽应远小于全角 1000，实测 {adv_hw}");
+    assert!(p_hw.bounding_box().height() < 130.0 && p_fw.bounding_box().height() < 130.0, "逗号不能被拉成汉字高度");
+}

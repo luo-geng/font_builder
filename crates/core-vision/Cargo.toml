@@ -17,3 +17,5 @@ miniz_oxide.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+fontdb.workspace = true
+ttf-parser.workspace = true

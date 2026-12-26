@@ -387,6 +387,7 @@ dependencies = [
  "core-template",
  "core-vector",
  "core-vision",
+ "dirs 6.0.0",
  "gpui-kit",
  "image",
  "kurbo",
@@ -1355,6 +1356,7 @@ name = "core-template"
 version = "0.1.0"
 dependencies = [
  "core-model",
+ "fontdb 0.24.0",
  "kurbo",
  "printpdf",
  "qrcode",
@@ -1395,6 +1397,7 @@ dependencies = [
  "core-model",
  "core-template",
  "core-vector",
+ "fontdb 0.24.0",
  "hayro",
  "image",
  "miniz_oxide 0.8.9",
@@ -1402,6 +1405,7 @@ dependencies = [
  "rqrr",
  "tempfile",
  "thiserror 2.0.24",
+ "ttf-parser",
 ]
 
 [[package]]

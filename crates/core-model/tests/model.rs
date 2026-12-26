@@ -131,3 +131,19 @@ fn candidate_merge_policies_dedupe_and_preserve_adjustments() {
     assert_eq!(sp.advance_width, 500);
     assert!(sp.candidates.is_empty());
 }
+
+#[test]
+fn old_project_json_without_prompt_font_fields_still_opens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = new_project(tmp.path());
+    let raw = std::fs::read_to_string(project.root.join("project.json")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let obj = v.as_object_mut().unwrap();
+    obj.remove("prompt_font_path");
+    obj.remove("prompt_font_index");
+    obj.remove("prompt_font_label");
+    std::fs::write(project.root.join("project.json"), serde_json::to_vec(&v).unwrap()).unwrap();
+    let opened = Project::open(&project.root).unwrap();
+    assert!(opened.meta.prompt_font_path.is_none());
+    assert_eq!(opened.meta.prompt_font_index, 0);
+}

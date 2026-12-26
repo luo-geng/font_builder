@@ -8,7 +8,7 @@ use core_template::{ascii_set, get_preset};
 fn detail_schematic_renders_punctuation_cleanly() {
     let preset = get_preset("pen_a4").unwrap();
     let chars: Vec<char> = ascii_set().into_iter().take(24).collect(); // 覆盖预设前两行的列位置（前 3 列 x 2 行）
-    let img = render_paper_detail_rgba(&preset, &chars);
+    let img = render_paper_detail_rgba(&preset, &chars, None);
     assert!(img.width() > 200 && img.width() < 500 && img.height() > 180 && img.height() < 450);
 
     let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/schematic_detail_fixed.png");

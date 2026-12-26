@@ -47,7 +47,7 @@ fn flate_and_jpeg_wrapped_template_survive_hayro() {
         cols: preset.cols, rows: preset.rows, page_index: 1, cells,
     };
     let qr_expected = encode_qr_payload("abcdef12", &page_id);
-    let pdf_bytes = build_template_pdf_bytes(&preset, &[(page_id, entry)]).unwrap();
+    let pdf_bytes = build_template_pdf_bytes(&preset, &[(page_id, entry)], None).unwrap();
     let src = HayroRasterizer.render_pages(&pdf_bytes, 300.0).unwrap().remove(0);
     let src_gray: Vec<u8> = src.to_gray_image().into_raw();
 

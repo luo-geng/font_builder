@@ -26,9 +26,13 @@ fn build_sample_entry(preset_id: &str, chars: &[char]) -> (String, TemplateEntry
 #[test]
 fn hayro_renders_template_chinese_prompt_and_qr_decodes() {
     let preset = get_preset("pen_a4").unwrap();
-    let chars: Vec<char> = zh_punctuation_set().into_iter().take(20).chain(ascii_set().into_iter().take(20)).collect();
+    // 第 0 格固定放汉字「中」：之前用 zh_punctuation_set() 首字是全角逗号「，」，墨迹又窄又靠下导致采样框数不到足够暗像素
+    let chars: Vec<char> = std::iter::once('中')
+        .chain(zh_punctuation_set().into_iter().take(19))
+        .chain(ascii_set().into_iter().take(20))
+        .collect();
     let (page_id, entry, expected_qr) = build_sample_entry("pen_a4", &chars);
-    let pdf_bytes = build_template_pdf_bytes(&preset, &[(page_id.clone(), entry)]).unwrap();
+    let pdf_bytes = build_template_pdf_bytes(&preset, &[(page_id.clone(), entry)], None).unwrap();
 
     let pages = HayroRasterizer.render_pages(&pdf_bytes, 300.0).unwrap();
     assert_eq!(pages.len(), 1);

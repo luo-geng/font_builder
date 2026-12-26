@@ -11,6 +11,7 @@ use qrcode::{EcLevel, QrCode};
 use crate::charset::{dedupe_writable, paginate_chars};
 use crate::ids::{encode_qr_payload, next_page_id};
 use crate::preset::{A4_H_MM, A4_W_MM, BOX_BORDER_MM, GUIDE_RGB, MmRect, Preset};
+use crate::prompt_font::{PromptFontData, load_prompt_font_data};
 
 /// 霞鹜文楷 v1.530（SIL OFL 1.1 + 附加许可，见 LICENSES/OFL-LXGWWenKai.txt）。
 /// 提示字只提取字形轮廓画成 PDF 矢量多边形，绝不嵌入字体文件，保证所有阅读器一致显示。
@@ -22,6 +23,8 @@ pub struct GeneratedBatch {
     pub page_ids: Vec<String>,
     pub pages: usize,
     pub chars: Vec<char>,
+    /// 若项目选择的本地提示字体文件不可用而回退霞鹜文楷，这里给出一句人话说明。
+    pub prompt_font_warning: Option<String>,
 }
 
 fn mm_to_pt(mm: f64) -> Pt { Pt((mm * 72.0 / 25.4) as f32) }
@@ -155,8 +158,34 @@ fn push_qr_ops(ops: &mut Vec<Op>, qr: &QrCode, rect: &MmRect) {
     }
 }
 
+fn glyph_poly_for_face(face: &ttf_parser::Face, ch: char, em_mm: f64) -> Option<(Polygon, f64, f64)> {
+    let gid = face.glyph_index(ch)?;
+    if gid.0 == 0 { return None; }
+    let mut oc = OutlineCollector::default();
+    face.outline_glyph(gid, &mut oc)?;
+    let scale_pt = (em_mm * 72.0 / 25.4) / face.units_per_em() as f64;
+    let p = glyph_to_polygon(&oc.path, scale_pt);
+    if p.rings.is_empty() { return None; }
+    let mut min_y = f32::INFINITY;
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    for r in &p.rings {
+        for lp in &r.points {
+            min_y = min_y.min(lp.p.y.0);
+            min_x = min_x.min(lp.p.x.0);
+            max_x = max_x.max(lp.p.x.0);
+        }
+    }
+    let cx_local = ((min_x + max_x) as f64) / 2.0;
+    Some((p, min_y as f64, cx_local))
+}
+
 /// 纯内存生成多页字帖 PDF（提示字为矢量轮廓，页脚编号为标准 Helvetica，不嵌任何外部字体）。
-pub fn build_template_pdf_bytes(preset: &Preset, pages: &[(String, TemplateEntry)]) -> Result<Vec<u8>, String> {
+/// `prompt_font` 为可选本地提示字体；缺某个字形时逐字回退到内置霞鹜文楷。
+pub fn build_template_pdf_bytes(
+    preset: &Preset,
+    pages: &[(String, TemplateEntry)],
+    prompt_font: Option<&PromptFontData>,
+) -> Result<Vec<u8>, String> {
     let Some(first) = pages.first() else { return Err("字帖页数不能为空".to_string()) };
     let project_id = &first.1.project_id;
     let proj8 = project_id.get(..8).ok_or("project_id 格式错误")?.to_ascii_lowercase();
@@ -164,9 +193,8 @@ pub fn build_template_pdf_bytes(preset: &Preset, pages: &[(String, TemplateEntry
         return Err("同一份字帖 PDF 内不允许混入不同项目的页".to_string());
     }
 
-    let face = ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).map_err(|e| format!("提示字体解析失败: {e:?}"))?;
-    let upem = face.units_per_em() as f64;
-    let scale_pt = (preset.prompt_em_mm * 72.0 / 25.4) / upem;
+    let default_face = ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).map_err(|e| format!("提示字体解析失败: {e:?}"))?;
+    let custom_face = prompt_font.and_then(|d| ttf_parser::Face::parse(&d.bytes, d.index).ok());
 
     // 按字缓存局部基线处的多边形轮廓，跨格跨页复用
     let mut glyph_cache: HashMap<char, Option<(Polygon, f64, f64)>> = HashMap::new();
@@ -174,24 +202,9 @@ pub fn build_template_pdf_bytes(preset: &Preset, pages: &[(String, TemplateEntry
         for c in &entry.cells {
             if let Some(ch) = c.ch() {
                 if !glyph_cache.contains_key(&ch) {
-                    let poly = face.glyph_index(ch).and_then(|gid| {
-                        let mut oc = OutlineCollector::default();
-                        face.outline_glyph(gid, &mut oc)?;
-                        let p = glyph_to_polygon(&oc.path, scale_pt);
-                        if p.rings.is_empty() { return None; }
-                        // 局部 PDF y 向上坐标系中的最低点（墨迹最下缘）和横向中心
-                        let mut min_y = f32::INFINITY;
-                        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-                        for r in &p.rings {
-                            for lp in &r.points {
-                                min_y = min_y.min(lp.p.y.0);
-                                min_x = min_x.min(lp.p.x.0);
-                                max_x = max_x.max(lp.p.x.0);
-                            }
-                        }
-                        let cx_local = ((min_x + max_x) as f64) / 2.0;
-                        Some((p, min_y as f64, cx_local))
-                    });
+                    let poly = custom_face.as_ref()
+                        .and_then(|f| glyph_poly_for_face(f, ch, preset.prompt_em_mm))
+                        .or_else(|| glyph_poly_for_face(&default_face, ch, preset.prompt_em_mm));
                     glyph_cache.insert(ch, poly);
                 }
             }
@@ -235,7 +248,7 @@ pub fn build_template_pdf_bytes(preset: &Preset, pages: &[(String, TemplateEntry
             let Some(Some((poly, min_y_local, cx_local))) = glyph_cache.get(&ch) else { continue };
             let b = preset.box_rect_mm(c.row, c.col);
             // 公共公式：墨迹下缘距框顶固定 1.2mm，横向居中于书写框中心
-            let r_mm = preset.prompt_rect_mm(c.row, c.col, 0.0, 0.0, upem);
+            let r_mm = preset.prompt_rect_mm(c.row, c.col, 0.0, 0.0, 1000.0);
             let target_bottom_pt = mm_to_pt_f(A4_H_MM - r_mm.bottom()) as f32;
             let offset_x = mm_to_pt_f(b.cx()) as f32 - *cx_local as f32;
             let offset_y = target_bottom_pt - *min_y_local as f32;
@@ -314,7 +327,14 @@ pub fn generate_template_pdf(
         entries_to_add.push((pid, entry));
     }
 
-    let pdf_bytes = build_template_pdf_bytes(preset, &entries_to_add)?;
+    let (font_data, prompt_font_warning) = match &project.meta.prompt_font_path {
+        Some(path) => match load_prompt_font_data(path, project.meta.prompt_font_index) {
+            Ok(d) => (Some(d), None),
+            Err(e) => (None, Some(format!("项目里选的提示字体读取失败（{e}），本次提示字已自动改用内置霞鹜文楷。"))),
+        },
+        None => (None, None),
+    };
+    let pdf_bytes = build_template_pdf_bytes(preset, &entries_to_add, font_data.as_ref())?;
     project.append_template_pages(entries_to_add)?;
 
     if let Some(parent) = output_pdf_path.parent() {
@@ -322,5 +342,33 @@ pub fn generate_template_pdf(
     }
     core_model::atomic_write(output_pdf_path, &pdf_bytes).map_err(|e| format!("写入 PDF 失败: {e}"))?;
 
-    Ok(GeneratedBatch { pdf_path: output_pdf_path.to_path_buf(), page_ids, pages: pages_chars.len(), chars })
+    Ok(GeneratedBatch {
+        pdf_path: output_pdf_path.to_path_buf(), page_ids, pages: pages_chars.len(), chars, prompt_font_warning,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_font_file_never_embedded_and_bad_path_falls_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = Project::create(tmp.path().join("p"), "测试", "TestFont", "TestFont").unwrap();
+
+        // 项目选择的本机字体路径已失效：必须回退霞鹜文楷并给出提示，不中断出 PDF
+        let mut p2 = project.clone();
+        p2.meta.prompt_font_path = Some("/definitely/missing/font_does_not_exist.ttf".into());
+        p2.save_meta().unwrap();
+        let batch = generate_template_pdf(&p2, &crate::preset::PEN_A4, &['中', '，'], &tmp.path().join("out.pdf")).unwrap();
+        assert!(batch.prompt_font_warning.is_some(), "字体文件不可用时必须给出回退提示");
+        let bytes = std::fs::read(&batch.pdf_path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("/FontFile"), "PDF 绝不能嵌入外部字体文件");
+
+        // 显式传入有效本地字体字节（用内置霞鹜当外部输入模拟本地文件）也不产生嵌入字体
+        let data = PromptFontData { bytes: PROMPT_FONT_TTF.to_vec(), index: 0 };
+        let b2 = build_template_pdf_bytes(&crate::preset::PEN_A4, &[(batch.page_ids[0].clone(), project.load_template_map().unwrap()[&batch.page_ids[0]].clone())], Some(&data)).unwrap();
+        assert!(!String::from_utf8_lossy(&b2).contains("/FontFile"));
+    }
 }

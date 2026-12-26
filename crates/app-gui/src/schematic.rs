@@ -6,9 +6,9 @@ use gpui_kit::RenderImage;
 use image::{Rgba, RgbaImage};
 use kurbo::{BezPath, Point};
 
-use core_template::Preset;
+use core_template::{Preset, PromptFontData};
 
-use crate::render_img::{blit_mask, ref_glyph_bez, ref_upem, rgba_to_render_image};
+use crate::render_img::{blit_mask, prompt_font_glyph_for, rgba_to_render_image};
 
 fn fill_rect_px(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 3]) {
     for y in y0.max(0)..y1.min(img.height() as i32) {
@@ -40,13 +40,13 @@ fn map_curve_bottom(src: &BezPath, x_left_in_patch: f64, bx0: f64, base_y_in_pat
     out
 }
 
-/// 生成前 3 列 × 2 行的放大方格样张（提示字位置与 PDF 完全一致）。
-pub fn render_paper_detail(preset: &Preset, chars: &[char]) -> Arc<RenderImage> {
-    rgba_to_render_image(render_paper_detail_rgba(preset, chars))
+/// 生成前 3 列 × 2 行的放大方格样张（提示字位置与 PDF 完全一致，可用自选本地提示字体）。
+pub fn render_paper_detail(preset: &Preset, chars: &[char], prompt_font: Option<&PromptFontData>) -> Arc<RenderImage> {
+    rgba_to_render_image(render_paper_detail_rgba(preset, chars, prompt_font))
 }
 
 /// 纯 RGBA 版本：便于单元测试直接存 PNG 核查。
-pub fn render_paper_detail_rgba(preset: &Preset, chars: &[char]) -> RgbaImage {
+pub fn render_paper_detail_rgba(preset: &Preset, chars: &[char], prompt_font: Option<&PromptFontData>) -> RgbaImage {
     let cols = 3u32.min(preset.cols as u32).max(1);
     let rows = 2u32.min(preset.rows as u32).max(1);
     let box_px: f64 = if preset.box_side_mm() > 32.0 { 90.0 } else if preset.box_side_mm() > 25.0 { 84.0 } else { 86.0 };
@@ -62,7 +62,6 @@ pub fn render_paper_detail_rgba(preset: &Preset, chars: &[char]) -> RgbaImage {
     let h = (pad * 2.0 + rows as f64 * pitch_y - row_gap_px + 6.0) as u32;
     let mut buf = RgbaImage::from_pixel(w, h, Rgba([255, 255, 255, 255]));
 
-    let upem = ref_upem();
     for r in 0..rows as u16 {
         for c in 0..cols as u16 {
             let box_mm = preset.box_rect_mm(r, c);
@@ -81,7 +80,8 @@ pub fn render_paper_detail_rgba(preset: &Preset, chars: &[char]) -> RgbaImage {
             // 提示字：与 PDF 相同的 prompt_rect_mm 目标框映射（固定缩放，不按单字外框拉伸）
             let idx = r as usize * preset.cols as usize + c as usize;
             if let Some(&ch) = chars.get(idx) {
-                if let Some((bez, b)) = ref_glyph_bez(ch) {
+                if let Some((bez, upem)) = prompt_font_glyph_for(prompt_font, ch) {
+                    let b = kurbo::Shape::bounding_box(&bez);
                     if b.width() > 0.0 && b.height() > 0.0 {
                         let r_mm = preset.prompt_rect_mm(r, c, b.width(), b.height(), upem);
                         let rx = bx as f64 + (r_mm.x - box_mm.x) * px_per_mm;

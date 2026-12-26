@@ -102,22 +102,25 @@ fn make_fake_scan_pdf(vector_pdf: &std::path::Path, project: &Project, out_path:
 #[gpui_kit::test]
 async fn end_to_end_project_print_import_conflict_and_export(cx: &mut TestAppContext) {
     let (handle, view, tmp) = open_studio(cx);
-    let proj_dir = tmp.path().join("my_font_project");
+    let custom_root = tmp.path().join("自定义项目保存位置");
 
-
-    // 1) 新建项目（通过欢迎页真实按钮点击）
+    // 1) 用户在起始页指定了保存位置后新建项目：必须建在指定目录下，绝不写到真实 ~/手写字体工坊
     on_window(&handle, cx, |window, app| {
+        view.update(app, |this, _| { this.save_dir = custom_root.clone(); });
+        window.render_frame(app);
         window.click("btn-create-small", app);
         window.render_frame(app);
     });
-    cx.update(|app| assert_eq!(view.read(app).step, Step::Print, "点创建后应跳到印字帖步骤"));
+    cx.update(|app| {
+        assert_eq!(view.read(app).step, Step::Print, "点创建后应跳到印字帖步骤");
+        let proj = view.read(app).project.clone().expect("点创建后应有打开的项目");
+        assert!(proj.root.starts_with(&custom_root), "项目应建在用户选择的目录下: {:?}", proj.root);
+        assert!(proj.root.join("project.json").exists(), "project.json 应在自选目录下生成");
+    });
 
-    // 2) 把字帖字符设置成固定测试字集，点击「生成字帖 PDF」并等待后台完成
+    // 2) 在刚创建的自选位置项目里设置固定测试字集，点击「生成字帖 PDF」并等待后台完成
     on_window(&handle, cx, |window, app| {
         view.update(app, |this, cx| {
-            let p = Project::create(&proj_dir, "测试手书", "UITestHand", "UITestHand").unwrap();
-            this.project = Some(std::sync::Arc::new(p));
-            this.refresh_from_project();
             this.set_chars_text("中口oO，,.gy空".to_string(), window, cx);
             this.generate_sheet_from_input(cx);
         });
@@ -206,14 +209,25 @@ async fn end_to_end_project_print_import_conflict_and_export(cx: &mut TestAppCon
     assert!(face.glyph_index('，').is_some());
     assert!(face.glyph_index(',').is_some());
 
-    // 7) 外部单图替换：用户显式确认字符后入库（非 OCR）
+    // 7) 外部单张照片导入：打开校样面板自动预填字符，点「收进字库」入库（非 OCR）
     let img_path = tmp.path().join("hand_cat.png");
     make_glyph_png('猫', &img_path);
-    view.update(cx, |this, cx| this.import_image_for_char(img_path, '猫', cx));
+    view.update(cx, |this, cx| this.start_photo_sheet_from_file(img_path, Some('猫'), cx));
+    cx.wait_for(handle_any, Duration::from_secs(30), |w, app| {
+        w.render_frame(app);
+        view.read(app).photo_sheet.is_some()
+    }).await;
+    on_window(&handle, cx, |window, app| {
+        window.render_frame(app);
+        window.click("btn-photo-commit", app);
+    });
     cx.wait_for(handle_any, Duration::from_secs(30), |_w, app| {
         !view.read(app).busy && view.read(app).glyphs.contains_key(&codepoint_key('猫'))
     }).await;
-    cx.update(|app| assert_eq!(view.read(app).selected_char, Some('猫')));
+    cx.update(|app| {
+        assert_eq!(view.read(app).selected_char, Some('猫'));
+        assert!(view.read(app).photo_sheet.is_none(), "收进字库后校样面板应关闭");
+    });
 
 }
 

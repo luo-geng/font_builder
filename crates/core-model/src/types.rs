@@ -23,6 +23,15 @@ pub struct ProjectMeta {
     pub ascender: i16,
     pub descender: i16,
     pub created_at: String,
+    /// 提示字选用的本机字体文件路径（None = 内置霞鹜文楷）。仅在本机读取轮廓画矢量图形，绝不嵌入 PDF。
+    #[serde(default)]
+    pub prompt_font_path: Option<String>,
+    /// 字体合集（.ttc）内的子字体索引，普通字体为 0。
+    #[serde(default)]
+    pub prompt_font_index: u32,
+    /// 提示字在界面里显示的名称（如「霞鹜文楷」「PingFang SC」或所选文件名）。
+    #[serde(default)]
+    pub prompt_font_label: Option<String>,
 }
 
 impl ProjectMeta {

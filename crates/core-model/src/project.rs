@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+#[derive(Debug, Clone)]
 pub struct Project {
     pub root: PathBuf,
     pub meta: ProjectMeta,
@@ -68,6 +69,9 @@ impl Project {
             ascender: 850,
             descender: -200,
             created_at: now_iso,
+            prompt_font_path: None,
+            prompt_font_index: 0,
+            prompt_font_label: None,
         };
         atomic_write_json(&root.join("project.json"), &meta).map_err(|e| e.to_string())?;
         atomic_write_json(&root.join("glyphs.json"), &crate::types::GlyphsIndex::new()).map_err(|e| e.to_string())?;

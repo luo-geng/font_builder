@@ -1,5 +1,5 @@
 use image::GrayImage;
-use kurbo::BezPath;
+use kurbo::{Affine, BezPath, Shape};
 use visioncortex::{BinaryImage, PathSimplifyMode};
 
 use core_model::is_cjk_or_fullwidth;
@@ -90,18 +90,71 @@ pub fn default_advance_fallback(ch: char) -> u16 {
     if ch == ' ' { 500 } else if is_cjk_or_fullwidth(ch) { 1000 } else { 500 }
 }
 
-/// 单张图片替换（外部 JPG/PNG 二值化并裁成正方形墨迹图后的矢量化）：
-/// 同样使用正方形固定比例与基线参考位置映射（不做各向异性拉伸），大小高低可在检查器里再微调。
-pub fn vectorize_square_image(ink_mask: &GrayImage, ch: char) -> Result<VectorizedGlyph, VectorError> {
+/// 单字拍照导入的第一步：把方形二值墨迹图映射到中性字身坐标。
+/// 固定映射：正方形宽 = 1000 单位、墨迹中心在 (500, 0)，等比缩放绝不拉伸纵横比；
+/// 传 '中' 只是复用内部「全角居中、不做半角左移」的收尾规则，不读取也不猜测照片内容。
+pub fn vectorize_photo_mask(ink_mask: &GrayImage) -> Result<VectorizedGlyph, VectorError> {
     let (w, h) = ink_mask.dimensions();
-    if w == 0 || w != h { return Err(VectorError::EmptyInput); }
+    if w == 0 || w != h {
+        return Err(VectorError::EmptyInput);
+    }
     let s = w as f64;
-    let map = CellToEm {
-        scale: 860.0 / s,
-        inner_side_px: s,
-        baseline_v_px: s * 0.82,
+    let map = CellToEm { scale: 1000.0 / s, inner_side_px: s, baseline_v_px: s * 0.5 };
+    vectorize_with_map(ink_mask, '中', "patch_a4", &map)
+}
+
+/// 单字拍照导入的第二步：根据【用户在界面上明确输入的字符】把中性基准轮廓摆放到合适字身位置，
+/// 返回 `(落位后的基准轮廓 placed_bez, 默认 advance_width)`。
+/// 只用字符的 Unicode 类别设定初始字高与基线（零 OCR，不识别照片内容），且作为基准轮廓落位后，
+/// 后续滑块的 scale 默认从 1.0 起步（不触及 entry.scale 的 0.2..3.0 钳制），调大小就是真实百分比。
+pub fn photo_initial_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
+    let bb = neutral_bez.bounding_box();
+    let (w, h) = (bb.width(), bb.height());
+    if w <= 0.0 || h <= 0.0 {
+        return (neutral_bez.clone(), default_advance_fallback(ch));
+    }
+    let is_zh_punct = matches!(ch as u32, 0x3000..=0x303F | 0xFF01..=0xFF65);
+    let cjk_ideograph_like = is_cjk_or_fullwidth(ch) && !is_zh_punct;
+    let (target_h, y_bottom): (f64, f64) = if cjk_ideograph_like {
+        (760.0, 0.0)
+    } else if matches!(ch, '，' | ',' | '、') {
+        (95.0, -70.0)
+    } else if matches!(ch, '.' | '。' | '·' | '•') {
+        (85.0, 0.0)
+    } else if matches!(ch, '\'' | '‘' | '’' | '"' | '“' | '”') {
+        (140.0, 540.0)
+    } else if matches!(ch, '-' | '–' | '—' | '－') {
+        (70.0, 210.0)
+    } else if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+        (680.0, 0.0)
+    } else if ch.is_ascii_lowercase() {
+        if matches!(ch, 'g' | 'p' | 'q' | 'y') {
+            // 整体高度 = x 字高(约470) + 下伸(约190)，底放在 -190 时顶自然落在 +470 腰线附近
+            (660.0, -190.0)
+        } else if ch == 'j' {
+            (680.0, -190.0)
+        } else if matches!(ch, 'b' | 'd' | 'f' | 'h' | 'k' | 'l') {
+            (680.0, 0.0)
+        } else {
+            (460.0, 0.0)
+        }
+    } else {
+        (560.0, 0.0)
     };
-    vectorize_with_map(ink_mask, ch, "patch_a4", &map)
+
+    let s = (target_h / h).clamp(0.01, 50.0);
+    let (adv, tx) = if is_cjk_or_fullwidth(ch) {
+        let cx = (bb.min_x() + bb.max_x()) / 2.0;
+        (1000u16, 500.0 - cx * s)
+    } else {
+        let lsb = 45.0;
+        let adv = (w * s + 2.0 * lsb).round().clamp(50.0, 1500.0) as u16;
+        (adv, lsb - bb.min_x() * s)
+    };
+    let ty = y_bottom - bb.min_y() * s;
+    let mut placed = neutral_bez.clone();
+    placed.apply_affine(Affine::new([s, 0.0, 0.0, s, tx, ty]));
+    (placed, adv)
 }
 
 fn finish_subpaths(mut subpaths: Vec<SubPath>, ch: char) -> Result<VectorizedGlyph, VectorError> {

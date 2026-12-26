@@ -26,4 +26,12 @@
 
 ## 阶段 3：开源发布与三平台 CI
 - [x] LICENSE、README（使用步骤、打印扫描指南、未签名放行说明）、关于页 OFL 声明
-- [x] GitHub Actions（YAML 已写好；尚未打 tag 实跑远程流水线）：Linux/Windows/macOS 核心测试 + release 打包（zip / app+dmg / tar.gz）
+- [x] GitHub Actions（YAML 已写好；尚未打 tag 实跑远程流水线）：Linux/Windows/macOS 核心测试 + release 打包（NSIS setup.exe / app+icns+dmg / deb+rpm，Rust 用 stable）
+
+## 增量体验完善（本次已落地）
+- [x] Rust 改用 `stable` 稳定工具链（CI 同步更新）；清理机器私有 `.cargo/config.toml` 与 `/home/...` 文档残留
+- [x] 新建项目起始页可自选保存位置（路径实时预览 + 更改位置按钮），修复测试污染真实 `~/手写字体工坊` 的问题
+- [x] 字帖提示字支持系统默认中文字体与本机任意 `.ttf/.otf/.ttc` 字体（仅画矢量轮廓不嵌 PDF，逐字回退霞鹜文楷），示意图同步预览
+- [x] 「写单个字 + 拍照」校样面板（字符+照片输入、零 OCR、滑块微调、范字对比、保留旧候选且显示新写法）与克制动效（落墨显影 / 铺纸入场 / 定位回执）
+- [x] 重画手写风应用图标并接入 Linux/macOS icns/Windows ICO；界面左栏底部常驻软件简介、作者（骆庚）与仓库地址
+- [x] 代码许可证改为 MIT（保留 GPUI Apache-2.0 声明与霞鹜文楷 OFL 文本）

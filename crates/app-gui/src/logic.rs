@@ -1,7 +1,7 @@
 //! 纯业务辅助函数（不依赖 GPUI 类型，可在无头测试和后台线程中直接运行）。
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use core_font::{FontMetricsInput, GlyphInput, collect_project_glyphs, compile_ttf};
 use core_model::{Project, TemplateMap, codepoint_key};
@@ -86,12 +86,40 @@ pub fn compute_missing(text: &str, glyphs: &std::collections::BTreeMap<String, c
     out
 }
 
+/// 默认项目保存的父目录：优先各平台「文档」目录（macOS 文稿 / Windows 文档），拿不到再退主目录。
+/// 绝不退回系统临时目录——临时目录会被系统清理，不能拿来存用户手写的字。
 pub fn default_projects_root() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir());
-    home.join("手写字体工坊")
+    let base = dirs::document_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("手写字体工坊")
+}
+
+/// 计算新项目目录：<save_dir>/<安全名称>；若已有 project.json 则自动追加 -2、-3。
+/// 界面路径预览与实际创建共用此函数，保证用户看到的路径就是最终落盘路径。
+pub fn unique_project_dir(save_dir: &Path, raw_name: &str) -> PathBuf {
+    let base = safe_dir_name(raw_name);
+    let mut dir = save_dir.join(&base);
+    let mut n = 2;
+    while dir.join("project.json").exists() {
+        dir = save_dir.join(format!("{base}-{n}"));
+        n += 1;
+    }
+    dir
+}
+
+/// 示意图前 6 格优先挑汉字再补字母：如果前几个字符全是 !、" 等细标点，不同提示字体的差别看不出来。
+pub fn schematic_sample_chars(chars: &[char]) -> Vec<char> {
+    let mut picked: Vec<char> = chars.iter().copied().filter(|c| is_cjk_ideograph(*c)).take(4).collect();
+    for &c in chars {
+        if picked.len() >= 6 { break; }
+        if !picked.contains(&c) && c.is_alphabetic() { picked.push(c); }
+    }
+    for &c in chars {
+        if picked.len() >= 6 { break; }
+        if !picked.contains(&c) { picked.push(c); }
+    }
+    picked
 }
 
 /// 把一个字符转成安全的文件/目录名片段。
@@ -121,5 +149,45 @@ pub fn export_font_bytes(project: &Project) -> Result<(Vec<u8>, usize), String> 
         descender: project.meta.descender,
     }, glyphs).map_err(|e| e.to_string())?;
     Ok((bytes, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_project_dir_handles_conflicts_and_unsafe_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("不存在的新目录");
+
+        // 目标不存在时直接用原名，且不预先创建目录
+        let d1 = unique_project_dir(&root, "阿林的手写/字体");
+        assert_eq!(d1, root.join("阿林的手写字体"));
+        assert!(!d1.exists());
+
+        // 仅有同名空目录（无 project.json）时沿用原名（与原创建逻辑一致）
+        std::fs::create_dir_all(&d1).unwrap();
+        assert_eq!(unique_project_dir(&root, "阿林的手写/字体"), d1);
+
+        // 已是项目目录时自动追加 -2
+        std::fs::write(d1.join("project.json"), "{}").unwrap();
+        assert_eq!(unique_project_dir(&root, "阿林的手写/字体"), root.join("阿林的手写字体-2"));
+
+        // 名字全是非法字符时回退默认名
+        assert_eq!(unique_project_dir(&root, " / "), root.join("MyFont"));
+
+        // 默认保存根目录不落在系统临时目录里
+        let def = default_projects_root();
+        assert_eq!(def.file_name().and_then(|s| s.to_str()), Some("手写字体工坊"));
+        assert!(!def.starts_with(std::env::temp_dir()), "默认项目目录不能落在临时目录: {def:?}");
+    }
+
+    #[test]
+    fn schematic_sample_prefers_hanzi_then_letters() {
+        let chars: Vec<char> = "!”#abc中山河口".chars().collect();
+        let sample = schematic_sample_chars(&chars);
+        assert_eq!(sample, "中山河口ab".chars().collect::<Vec<_>>());
+        assert_eq!(sample.len(), 6);
+    }
 }
 

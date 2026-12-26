@@ -19,7 +19,7 @@ fn prompt_glyphs_visible_in_poppler_and_hayro() {
         cols: preset.cols, rows: preset.rows, page_index: 1, cells,
     };
     let pid = "H1-20261226-abcd-001".to_string();
-    let pdf_bytes = build_template_pdf_bytes(&preset, &[(pid, entry)]).unwrap();
+    let pdf_bytes = build_template_pdf_bytes(&preset, &[(pid, entry)], None).unwrap();
 
     let tmp = tempfile::tempdir().unwrap();
     let pdf_path = tmp.path().join("template.pdf");

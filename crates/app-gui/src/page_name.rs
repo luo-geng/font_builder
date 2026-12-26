@@ -6,16 +6,17 @@ use gpui_kit::component::input::{Input, Textarea};
 use core_template::preset::PEN_A4;
 use core_template::all_presets;
 
+use crate::logic::unique_project_dir;
 use crate::schematic::render_paper_detail;
 use crate::studio::StudioApp;
-use crate::theme::{INK, PINE, RULE, SHEET, SOFT_PINE_BG};
+use crate::theme::{INK, MUTED, PINE, RULE, SHEET, SOFT_PINE_BG};
 use crate::ui_parts::*;
 
 fn sample_image() -> Arc<RenderImage> {
     static SAMPLE: OnceLock<Arc<RenderImage>> = OnceLock::new();
     SAMPLE.get_or_init(|| {
         let sample: Vec<char> = "山河故人日月星春夏秋冬风雨花".chars().collect();
-        render_paper_detail(&PEN_A4, &sample)
+        render_paper_detail(&PEN_A4, &sample, None)
     }).clone()
 }
 
@@ -24,6 +25,10 @@ impl StudioApp {
         let mut left = div().flex().flex_col().gap_4().max_w(px(620.)).flex_1().min_w(px(0.)).id("name-left-scroll").overflow_y_scroll().pr(px(4.));
 
         if self.project.is_none() {
+            let zh = self.name_zh.read(cx).value().to_string();
+            let en = self.name_en.read(cx).value().to_string();
+            let raw_name = if zh.trim().is_empty() { en.as_str() } else { zh.as_str() };
+            let preview_dir = unique_project_dir(&self.save_dir, raw_name).display().to_string();
             left = left
                 .child(page_title("打印出来，写下你的字"))
                 .child(muted_text("选好要写的字印成字帖，写完用扫描仪扫成 PDF 导回来，就能打出自己的字体。全程在电脑本地完成，不需要联网。"))
@@ -37,6 +42,13 @@ impl StudioApp {
                         .child(Input::new(&self.name_zh).id("input-name-zh"))
                         .child(muted_text("英文或拼音名称（安装到电脑后显示的名称）"))
                         .child(Input::new(&self.name_en).id("input-name-en"))
+                        .child(muted_text("保存位置（会在这个位置下建一个项目文件夹，点「更改位置」换到别的盘或文件夹）"))
+                        .child(
+                            div().flex().items_center().gap_3()
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(rgb(MUTED)).child(preview_dir))
+                                .child(outline_btn("btn-pick-save-dir", "更改位置", self.busy).flex_none()
+                                    .on_click(cx.listener(|this, _, _, cx| this.pick_project_save_dir(cx)))),
+                        )
                         .child(
                             div().flex().flex_wrap().gap_3().pt_2()
                                 .child(primary_btn("btn-create-small", "新建：先写 120 字（约 16 分钟）", false)
@@ -154,19 +166,38 @@ impl StudioApp {
             )
             .child(section_title("选一种格子纸"))
             .child(presets_row)
+            .child(
+                div().w_full().bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p_3()
+                    .flex().items_center().justify_between().gap_3()
+                    .child(
+                        div().flex().flex_col().gap_1().min_w(px(0.))
+                            .child(section_title("方框上方的提示字字体"))
+                            .child(muted_text(format!("当前：{} · 只画字形轮廓，不往 PDF 里嵌字体文件", self.current_prompt_font_label()))),
+                    )
+                    .child(outline_btn("btn-open-pfont", "更改提示字体", self.project.is_none() || self.busy).flex_none()
+                        .on_click(cx.listener(|this, _, window, cx| this.open_prompt_font_picker(window, cx)))),
+            )
             .child(actions)
             .child(paper_panel().flex().flex_col().gap_1()
                 .child(section_title("打印和扫描前看一眼"))
                 .child(muted_text("1. 四角黑块是电脑对齐用的，打印和裁剪时千万别裁掉；100% 或「适应页面」打印都可以被自动校正。"))
-                .child(muted_text("2. 字写在方框内、横基线附近，别压住黑色方框线；写错了不用涂改液，下一页或补字帖重写即可。"))
-                .child(muted_text("3. 扫描建议 300–600 DPI、灰度或彩色模式（尽量不要用 1-bit 黑白二值模式）。")),
+                .child(muted_text("2. 字写在方框内、靠下的浅青横基线附近，别压住黑色方框线；写错了不用涂改液，下一页或补字帖重写即可。"))
+                .child(muted_text("3. 浅青两横一竖参考线在彩色/灰度扫描下会自动消失，不参与定位；扫描选 300–600 DPI 彩色或灰度，别用 1-bit 黑白，笔别用红/橙/粉色。")),
             );
 
         let proj8 = self.project.as_ref().map(|p| p.meta.proj8()).unwrap_or_else(|| "demo0001".to_string());
         let _ = &proj8;
-        let key = format!("{}|{}", preset.id, chars.iter().take(12).collect::<String>());
+        let pf_key = self.project.as_ref().map(|p| format!("{}:{:?}:{}", p.meta.prompt_font_path.clone().unwrap_or_default(), p.meta.prompt_font_index, p.meta.prompt_font_label.clone().unwrap_or_default())).unwrap_or_default();
+        let sample_chars = crate::logic::schematic_sample_chars(&chars);
+        let key = format!("{}|{}|{}|{}", preset.id, pf_key, sample_chars.iter().collect::<String>(), chars.len());
         if self.print_schematic_cache.as_ref().map(|(k, _)| k != &key).unwrap_or(true) {
-            let img = render_paper_detail(&preset, &chars);
+            // 只在示意图参数变化时读一次字体文件算轮廓（不常驻大字体字节、不每帧重画）
+            let font_data = self.project.as_ref().and_then(|p| {
+                p.meta.prompt_font_path.as_ref().and_then(|path| {
+                    core_template::load_prompt_font_data(path, p.meta.prompt_font_index).ok()
+                })
+            });
+            let img = render_paper_detail(&preset, &sample_chars, font_data.as_ref());
             self.print_schematic_cache = Some((key, img));
         }
         let arc = self.print_schematic_cache.as_ref().unwrap().1.clone();

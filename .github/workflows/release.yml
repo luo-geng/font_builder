@@ -21,84 +21,60 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             label: windows-x86_64
-            pkg_name: handwriting-font-studio-windows-x86_64.zip
+            pkg_name: handwriting-font-studio-windows-x86_64-setup.exe
           - os: macos-14
             target: aarch64-apple-darwin
             label: macos-arm64
             pkg_name: handwriting-font-studio-macos-arm64.dmg
 
     runs-on: ${{ matrix.os }}
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      VERSION_RAW: ${{ github.ref_name }}
+      PKG_NAME: ${{ matrix.pkg_name }}
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: 安装 Rust 1.101.0 与目标
+      - name: 安装 Rust stable 与目标
+        shell: bash
         run: |
-          rustup toolchain install 1.101.0 --profile minimal --target ${{ matrix.target }}
-          rustup default 1.101.0
+          rustup toolchain install stable --profile minimal --target "$BUILD_TARGET"
+          rustup default stable
 
-      - name: 安装 Linux 依赖（Ubuntu）
+      - name: 安装 Linux 依赖（Ubuntu 22.04 构建以保证 glibc 2.35 兼容 Debian 12/13 与新版 Ubuntu）
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libvulkan-dev pkg-config poppler-utils rpm
 
       - name: 先跑核心测试把关
-        run: cargo test --target ${{ matrix.target }} -p core-model -p core-template -p core-vision -p core-vector -p core-font
+        shell: bash
+        run: cargo test --target "$BUILD_TARGET" -p core-model -p core-template -p core-vision -p core-vector -p core-font
 
       - name: 编译 release 二进制
-        run: cargo build --release --target ${{ matrix.target }} -p app-gui --bin handwriting-font-studio
+        shell: bash
+        run: cargo build --release --target "$BUILD_TARGET" -p app-gui --bin handwriting-font-studio
 
-      - name: 打包 Linux deb / rpm / tar.gz
+      - name: 打包 Linux deb / rpm
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         env:
           REQUIRE_RPM: "1"
-        run: |
-          bash scripts/package_linux.sh target/${{ matrix.target }}/release/handwriting-font-studio "${GITHUB_REF_NAME:-v0.1.0}" dist-linux
+        run: bash scripts/package_linux.sh "target/$BUILD_TARGET/release/handwriting-font-studio" "$VERSION_RAW" dist-linux
 
-      - name: 打包 Windows zip
+      - name: 打包 Windows NSIS 安装器（setup.exe，不打 zip）
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/handwriting-font-studio/LICENSES | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/handwriting-font-studio.exe dist/handwriting-font-studio/
-          Copy-Item LICENSE, README.md dist/handwriting-font-studio/
-          Copy-Item LICENSES/* dist/handwriting-font-studio/LICENSES/
-          Compress-Archive -Path dist/handwriting-font-studio -DestinationPath ${{ matrix.pkg_name }} -Force
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows.ps1 -Version $env:VERSION_RAW -OutFile "dist/$env:PKG_NAME" -BinPath "target/$env:BUILD_TARGET/release/handwriting-font-studio.exe"
 
-      - name: 打包 macOS app + dmg（ad-hoc 签名供 Apple Silicon 运行）
+      - name: 打包 macOS app + icns 图标 + dmg（ad-hoc 签名供 Apple Silicon 运行）
         if: matrix.target == 'aarch64-apple-darwin'
         shell: bash
-        run: |
-          APP="dist/手写字体工坊.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/LICENSES"
-          cp target/${{ matrix.target }}/release/handwriting-font-studio "$APP/Contents/MacOS/handwriting-font-studio"
-          cp LICENSES/* "$APP/Contents/Resources/LICENSES/"
-          cp LICENSE "$APP/Contents/Resources/"
-          cat > "$APP/Contents/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleExecutable</key><string>handwriting-font-studio</string>
-            <key>CFBundleIdentifier</key><string>com.local.handwriting-font-studio</string>
-            <key>CFBundleName</key><string>手写字体工坊</string>
-            <key>CFBundleDisplayName</key><string>手写字体工坊</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.1.0</string>
-            <key>CFBundleVersion</key><string>1</string>
-            <key>LSMinimumSystemVersion</key><string>12.0</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
-          PLIST
-          codesign --force --deep --sign - "$APP"
-          mkdir -p dmg_staging
-          cp -R "$APP" dmg_staging/
-          ln -s /Applications dmg_staging/Applications
-          hdiutil create -volname "手写字体工坊" -srcfolder dmg_staging -ov -format UDZO "${{ matrix.pkg_name }}"
+        run: bash scripts/package_macos.sh "target/$BUILD_TARGET/release/handwriting-font-studio" "$VERSION_RAW" "dist/$PKG_NAME"
 
-      - name: 上传 Linux 安装包（deb / rpm / tar.gz）
+      - name: 上传 Linux 安装包（deb / rpm）
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         uses: actions/upload-artifact@v4
         with:

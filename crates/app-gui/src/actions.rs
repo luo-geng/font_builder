@@ -3,17 +3,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::*;
-use gpui_kit::component::input::InputState;
 
-use core_model::{
-    ConflictPolicy, ImportItem, MergeStats, Project, codepoint_key, sha256_hex,
-};
+use core_model::{MergeStats, Project};
 use core_template::{GeneratedBatch, Preset, generate_template_pdf, get_preset};
-use core_vision::{PageOk, PageOutcome, PdfAnalysis, analyze_pdf_bytes, binarize_single_image, commit_pages};
+use core_vision::{PageOk, PageOutcome, PdfAnalysis, analyze_pdf_bytes, commit_pages};
 
-use crate::logic::{Step, default_projects_root, export_font_bytes};
+use crate::logic::{Step, export_font_bytes, unique_project_dir};
 use crate::render_img::decode_png_render_image;
-use crate::studio::{AppModal, PendingBatch, PendingPage, StudioApp, starter_daily_chars, starter_small_chars};
+use crate::studio::{PendingBatch, PendingPage, StudioApp, starter_daily_chars, starter_small_chars};
 
 fn unique_pdf_path(project: &Project, preset: &Preset) -> PathBuf {
     let dir = project.root.join("templates_pdf");
@@ -93,18 +90,32 @@ impl StudioApp {
     pub fn create_project_with_choice(&mut self, daily: bool, window: &mut Window, cx: &mut Context<Self>) {
         let en = self.name_en.read(cx).value().to_string();
         let zh = self.name_zh.read(cx).value().to_string();
-        let root = self.projects_root_override.clone().unwrap_or_else(default_projects_root);
-        let base = crate::logic::safe_dir_name(if zh.trim().is_empty() { &en } else { &zh });
-        let mut dir = root.join(&base);
-        let mut n = 2;
-        while dir.join("project.json").exists() {
-            dir = root.join(format!("{base}-{n}"));
-            n += 1;
-        }
+        let base = if zh.trim().is_empty() { en } else { zh };
+        let dir = unique_project_dir(&self.save_dir, &base);
         let initial = if daily { starter_daily_chars() } else { starter_small_chars() };
         if let Err(e) = self.create_project_at(&dir, initial, window, cx) {
-            self.set_status(format!("创建项目失败：{e}"), true, cx);
+            self.set_status(format!("在 {} 创建项目失败：{e}", dir.display()), true, cx);
         }
+    }
+
+    pub fn pick_project_save_dir(&mut self, cx: &mut Context<Self>) {
+        if self.busy { return; }
+        let me = cx.entity();
+        cx.spawn(async move |_weak, acx: &mut AsyncApp| {
+            let opts = PathPromptOptions {
+                files: false, directories: true, multiple: false,
+                prompt: Some("选择字体项目保存位置".into()),
+            };
+            let rx = acx.update(|app| app.prompt_for_paths(opts));
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(first) = paths.into_iter().next() {
+                    me.update(acx, |this, cx| {
+                        this.save_dir = first;
+                        cx.notify();
+                    });
+                }
+            }
+        }).detach();
     }
 
     pub fn open_project_dialog(&mut self, cx: &mut Context<Self>) {
@@ -141,12 +152,14 @@ impl StudioApp {
             move || generate_template_pdf(&project, &preset, &chars, &out_path),
             |this, res: Result<GeneratedBatch, String>, cx| match res {
                 Ok(batch) => {
+                    let warn = batch.prompt_font_warning.clone();
                     this.last_exported_pdf = Some(batch.pdf_path.clone());
                     this.refresh_from_project();
-                    this.set_status(
-                        format!("字帖 PDF 已生成：共 {} 页（{} 个字），已自动登记字帖编号。", batch.pages, batch.chars.len()),
-                        false, cx,
-                    );
+                    let base_msg = format!("字帖 PDF 已生成：共 {} 页（{} 个字），已自动登记字帖编号。", batch.pages, batch.chars.len());
+                    match warn {
+                        Some(w) => this.set_status(format!("{base_msg}注意：{w}"), true, cx),
+                        None => this.set_status(base_msg, false, cx),
+                    }
                 }
                 Err(e) => this.set_status(format!("生成字帖失败：{e}"), true, cx),
             },
@@ -185,14 +198,21 @@ impl StudioApp {
 
     pub fn start_import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else {
-            self.set_status("请先创建或打开字体项目，再导入扫描件。", true, cx);
+            self.set_status("请先创建或打开字体项目，再导入扫描件或照片。", true, cx);
             return;
         };
-        let pdf_paths: Vec<PathBuf> = paths.into_iter().filter(|p| {
-            p.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case("pdf")).unwrap_or(false)
-        }).collect();
+        let is_img = |p: &PathBuf| p.extension().map(|e| {
+            matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "heic")
+        }).unwrap_or(false);
+        let pdf_paths: Vec<PathBuf> = paths.iter().filter(|p| {            p.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case("pdf")).unwrap_or(false)
+        }).cloned().collect();
         if pdf_paths.is_empty() {
-            self.set_status("请拖入 PDF 扫描件。单张手机照片请到「看字导出」里点选字格后点「换一张图替换」。", true, cx);
+            // 拖进来的是照片（JPG/PNG 等）：直接进入「写单个字 + 拍照」校样面板，不再拒绝
+            if let Some(first_img) = paths.iter().find(|p| is_img(p)) {
+                self.start_photo_sheet_from_file(first_img.clone(), None, cx);
+            } else {
+                self.set_status("请拖入扫描好的字帖 PDF（整页）或手写字的照片（JPG / PNG）。", true, cx);
+            }
             return;
         }
         self.import_batches.clear();
@@ -303,7 +323,7 @@ impl StudioApp {
         let suggested = format!("{}.ttf", project.meta.ps_name);
         let me = cx.entity();
         cx.spawn(async move |_weak, acx: &mut AsyncApp| {
-            let rx = acx.update(|app| app.prompt_for_new_path(&default_projects_root(), Some(&suggested)));
+            let rx = acx.update(|app| app.prompt_for_new_path(&project.root, Some(&suggested)));
             if let Ok(Ok(Some(mut path))) = rx.await {
                 if path.extension().map(|e| e.is_empty()).unwrap_or(true) {
                     path.set_extension("ttf");
@@ -332,89 +352,6 @@ impl StudioApp {
                     );
                 }
                 Err(e) => this.set_status(format!("导出失败：{e}"), true, cx),
-            },
-            cx,
-        );
-    }
-
-    pub fn start_pick_replace_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ch) = self.selected_char else { return };
-        self.persist_live_adjust(cx);
-        self.replace_input = cx.new(|cx| {
-            InputState::new(window, cx).default_value(ch.to_string())
-        });
-        let me = cx.entity();
-        cx.spawn(async move |_weak, acx: &mut AsyncApp| {
-            let opts = PathPromptOptions {
-                files: true, directories: false, multiple: false,
-                prompt: Some("选择一张这个字的清晰书写照片（JPG / PNG）".into()),
-            };
-            let rx = acx.update(|app| app.prompt_for_paths(opts));
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(first) = paths.into_iter().next() {
-                    me.update(acx, |this, cx| {
-                        this.modal = Some(AppModal::ReplaceImage { image_path: first });
-                        cx.notify();
-                    });
-                }
-            }
-        }).detach();
-    }
-
-    /// 确认把外部图片替换为某个用户确认的字符（绝不 OCR 猜测）。
-    pub fn confirm_replace_image(&mut self, cx: &mut Context<Self>) {
-        let Some(AppModal::ReplaceImage { image_path }) = self.modal.clone() else { return };
-        let txt = self.replace_input.read(cx).value().to_string();
-        let mut chars = txt.trim().chars();
-        let Some(ch) = chars.next() else {
-            self.set_status("请确认要替换的字符后再点确定。", true, cx);
-            return;
-        };
-        if chars.next().is_some() {
-            self.set_status("一次只能替换 1 个字符，请输入单个汉字或字母（例如「永」或「A」）。", true, cx);
-            return;
-        }
-        self.modal = None;
-        self.import_image_for_char(image_path, ch, cx);
-    }
-
-    /// 同步/后台核心入口：把一张外部图片作为指定 ch 的新候选入库并立即选为当前写法。
-    pub fn import_image_for_char(&mut self, image_path: PathBuf, ch: char, cx: &mut Context<Self>) {
-        let Some(project) = self.project.clone() else { return };
-        self.spawn_bg(
-            &format!("正在处理「{ch}」的图片并入库……"),
-            move || {
-                let bytes = std::fs::read(&image_path).map_err(|e| format!("读取图片失败：{e}"))?;
-                let rgb = image::load_from_memory(&bytes).map_err(|e| format!("图片解码失败：{e}"))?.to_rgb8();
-                let mask = binarize_single_image(&rgb)?;
-                let v = core_vector::vectorize_square_image(&mask, ch).map_err(|e| e.to_string())?;
-                if !v.non_empty { return Err("矢量化后为空，请换一张笔画更清晰的照片。".to_string()); }
-                let sha = sha256_hex(&bytes);
-                let page_tag = format!("IMG-{}", ch as u32);
-                project.merge_glyphs(
-                    vec![ImportItem {
-                        ch, svg: v.svg, source_pdf_sha256: sha.clone(),
-                        page_id: page_tag.clone(), preset_id: "manual_image".into(),
-                        default_advance: v.advance_width,
-                    }],
-                    ConflictPolicy::KeepAsCandidate,
-                )?;
-                let glyphs = project.load_glyphs()?;
-                if let Some(entry) = glyphs.get(&codepoint_key(ch)) {
-                    if let Some(new_cand) = entry.candidates.iter().rev().find(|c| c.source_pdf_sha256 == sha && c.page_id == page_tag) {
-                        project.set_active_candidate(ch, &new_cand.id)?;
-                    }
-                }
-                Ok::<char, String>(ch)
-            },
-            |this, res: Result<char, String>, cx| match res {
-                Ok(ch) => {
-                    this.selected_char = Some(ch);
-                    this.pending_slider_sync = Some(ch);
-                    this.refresh_from_project();
-                    this.set_status(format!("已把新图片收为「{ch}」的字形并选中，可拖动滑块微调位置。"), false, cx);
-                }
-                Err(e) => this.set_status(format!("替换图片失败：{e}"), true, cx),
             },
             cx,
         );

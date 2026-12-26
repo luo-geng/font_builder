@@ -10,6 +10,7 @@ printpdf.workspace = true
 qrcode.workspace = true
 ttf-parser.workspace = true
 kurbo.workspace = true
+fontdb.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -37,11 +37,18 @@ impl StudioApp {
             .flex().items_center().justify_between().w_full()
             .child(
                 div().flex().flex_col().gap_1()
-                    .child(page_title("收手迹：导入扫描 PDF"))
-                    .child(muted_text("支持一次导入多份不同字帖。软件按二维码和四角黑块自动查表，绝不靠猜。")),
+                    .child(page_title("收手迹：扫描 PDF 或拍照补字"))
+                    .child(muted_text("整页字帖拖 PDF 自动按编号对字；临时只写了一个字，拍张照片填上字符就能直接补。")),
             )
-            .child(primary_btn("btn-pick-pdf", "选择扫描 PDF", self.busy || self.project.is_none())
-                .on_click(cx.listener(|this, _, _, cx| this.pick_import_files(cx))));
+            .child(
+                div().flex().flex_wrap().gap_2().justify_end()
+                    .child(outline_btn("btn-open-photo-sheet", "拍照补一个字", self.busy || self.project.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_photo_for_sheet(None, cx))))
+                    .child(outline_btn("btn-paste-photo-import", "粘贴照片补字", self.busy || self.project.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| this.paste_photo_into_sheet(cx))))
+                    .child(primary_btn("btn-pick-pdf", "选择扫描 PDF", self.busy || self.project.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_import_files(cx)))),
+            );
 
         let mut body = div().id("import-drop-area").flex_1().overflow_hidden().flex().flex_col().gap_3()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
@@ -54,8 +61,8 @@ impl StudioApp {
                     .w_full().h(px(250.))
                     .bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md()
                     .flex().flex_col().items_center().justify_center().gap_3()
-                    .child(div().text_size(px(18.)).text_color(rgb(PINE)).child("把扫描好的 PDF 拖到这里"))
-                    .child(muted_text("也可以点右上角「选择扫描 PDF」按钮，一次可以选多份字帖。"))
+                    .child(div().text_size(px(18.)).text_color(rgb(PINE)).child("把扫描好的 PDF 拖到这里（单字照片也可以直接拖进来）"))
+                    .child(muted_text("整页字帖点右上角「选择扫描 PDF」；临时写一个字就点「拍照补一个字」，输入字符 + 照片即可。"))
                     .child(muted_text("小贴士：整页扫描别裁四角黑块 · 300 DPI 左右 · 灰度或彩色模式扫描。")),
             );
         } else {

@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{RenderImage};
 use image::{Rgba, RgbaImage};
-use kurbo::{Affine, BezPath, PathEl, Point, Rect};
+use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 
 use core_font::apply_adjustment;
 use core_model::Candidate;
@@ -292,4 +292,82 @@ fn map_elements(src: &BezPath, f: &impl Fn(Point) -> Point) -> BezPath {
         }
     }
     out
+}
+
+/// 软件图标（1024×1024 PNG 内嵌进二进制，未打包成 .app 直接 cargo run 也能在界面里显示）。
+pub fn app_icon_image() -> Arc<RenderImage> {
+    static ICON: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let img = image::load_from_memory(include_bytes!("../../../assets/icon.png"))
+            .expect("内嵌图标 PNG 有效").into_rgba8();
+        rgba_to_render_image(img)
+    }).clone()
+}
+
+/// 按提示字体取某字的轮廓与其 upem；本地字体缺该字时回退内置霞鹜文楷（与 PDF 逐字回退规则一致）。
+pub fn prompt_font_glyph_for(data: Option<&core_template::PromptFontData>, ch: char) -> Option<(BezPath, f64)> {
+    if let Some(d) = data {
+        if let Ok(face) = ttf_parser::Face::parse(&d.bytes, d.index) {
+            if let Some(gid) = face.glyph_index(ch).filter(|g| g.0 != 0) {
+                let mut b = OutlineToBez::default();
+                if face.outline_glyph(gid, &mut b).is_some() {
+                    return Some((b.bez, face.units_per_em() as f64));
+                }
+            }
+        }
+    }
+    ref_glyph_bez(ch).map(|(b, _)| (b, ref_upem()))
+}
+
+/// 校样稿纸的静态底图（纸白 + 浅青基线/腰线/字身参考框），与 render_hand_glyph_paper 坐标完全一致。
+/// 把底图和笔迹墨层分开，落墨显影动画只需对墨层图片调透明度，不每帧重画光栅。
+pub fn paper_guide_canvas(size: u32) -> RgbaImage {
+    let mut buf = RgbaImage::from_pixel(size, size, Rgba([255, 255, 255, 255]));
+    let k = (size as f64) * 0.80 / 1000.0;
+    let tx = size as f64 / 2.0 - 500.0 * k;
+    let ty = size as f64 * 0.82;
+    let cyan_soft = [0xC9, 0xEE, 0xF1];
+    let cyan_box = [0xE6, 0xF4, 0xF5];
+    let cyan_base = [0x8F, 0xD6, 0xDE];
+    let top_px = (size as f64 * 0.06) as i32;
+    let bot_px = (size as f64 * 0.95) as i32;
+    draw_vline(&mut buf, tx.round() as i32, top_px, bot_px, cyan_box);
+    draw_vline(&mut buf, (tx + 1000.0 * k).round() as i32, top_px, bot_px, cyan_box);
+    draw_vline(&mut buf, (size / 2) as i32, top_px, bot_px, cyan_soft);
+    draw_hline(&mut buf, (ty - 400.0 * k).round() as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.94) as i32, cyan_soft);
+    draw_hline(&mut buf, ty.round() as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.94) as i32, cyan_base);
+    buf
+}
+
+/// 跟范字比一比：左边范字「山」、中间新写的字、右边范字「河」，排在同一条浅青基线上。
+pub fn render_photo_comparison(preview_bez: &BezPath, adv: u16) -> RgbaImage {
+    let k = 0.072; // 1000 字体单位 = 72px
+    let h = 112u32;
+    let base_y = 88.0f64;
+    let pad = 18.0;
+    let slot_ref = 1000.0 * k;
+    let slot_mid = adv.max(120) as f64 * k;
+    let gap = 14.0;
+    let w = (pad * 2.0 + slot_ref * 2.0 + slot_mid + gap * 2.0).ceil() as u32;
+    let mut buf = RgbaImage::from_pixel(w, h, Rgba([255, 255, 255, 255]));
+    draw_hline(&mut buf, base_y.round() as i32, 8, w as i32 - 8, [0x9A, 0xD6, 0xDA]);
+
+    let draw_ref = |buf: &mut RgbaImage, ch: char, slot_left: f64| {
+        if let Some((rbez, _)) = ref_glyph_bez(ch) {
+            let s = k * (1000.0 / ref_upem());
+            let local = map_elements(&rbez, &|pt| Point::new(pt.x * s, base_y - pt.y * s));
+            let bb = local.bounding_box();
+            let shift = (slot_left + slot_ref / 2.0) - (bb.x0 + bb.x1) / 2.0;
+            let centered = map_elements(&local, &|p| Point::new(p.x + shift, p.y));
+            let mask = render_bez_mask(&centered, Affine::IDENTITY, w, h);
+            blit_mask(buf, &mask, 0, 0, [0x7B, 0x8D, 0x85], 0.85);
+        }
+    };
+    draw_ref(&mut buf, '山', pad);
+    let mid_left = pad + slot_ref + gap;
+    let mid_bez = map_elements(preview_bez, &|p| Point::new(mid_left + p.x * k, base_y - p.y * k));
+    let mask = render_bez_mask(&mid_bez, Affine::IDENTITY, w, h);
+    blit_mask(&mut buf, &mask, 0, 0, [0x1E, 0x2A, 0x32], 1.0);
+    draw_ref(&mut buf, '河', mid_left + slot_mid + gap);
+    buf
 }

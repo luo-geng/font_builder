@@ -23,6 +23,7 @@ struct CellUi {
     done: bool,
     multi: bool,
     selected: bool,
+    just_added: bool,
     thumb: Arc<RenderImage>,
 }
 
@@ -68,7 +69,7 @@ impl StudioApp {
             } else {
                 self.missing_thumb(*ch)
             };
-            cells_ui.push(CellUi { ch: *ch, done, multi, selected, thumb });
+            cells_ui.push(CellUi { ch: *ch, done, multi, selected, just_added: self.just_added_char == Some(*ch), thumb });
         }
         let mut rows: Vec<Vec<CellUi>> = Vec::new();
         for chunk in cells_ui.chunks(cols) { rows.push(chunk.to_vec()); }
@@ -105,6 +106,16 @@ impl StudioApp {
                                         .on_click(move |_, window, app| {
                                             let _ = weak.update(app, |this, cx| this.select_char(ch, window, cx));
                                         });
+                                    if c.just_added {
+                                        // 定位回执：刚收进的新字格外圈松绿细框 900ms 渐隐，告诉你字收到哪了（只动透明度）
+                                        let hl = div().w(px(88.)).h(px(94.)).rounded_sm().border_2().border_color(rgb(PINE))
+                                            .with_animation(
+                                                SharedString::from(format!("cell-just-added-{:04X}", ch as u32)),
+                                                Animation::new(std::time::Duration::from_millis(900)).with_easing(ease_in_out),
+                                                |el: Div, d: f32| el.opacity(1.0 - d),
+                                            );
+                                        card = card.child(div().absolute().top(px(-2.)).left(px(-2.)).child(hl));
+                                    }
                                     if c.multi {
                                         card = card.child(div().absolute().top(px(5.)).right(px(5.)).w(px(7.)).h(px(7.)).rounded_full().bg(rgb(PINE)));
                                     }
@@ -235,8 +246,8 @@ impl StudioApp {
             .child(div().flex().flex_wrap().gap_2()
                 .child(outline_btn("btn-reset-adjust", "恢复默认", false)
                     .on_click(cx.listener(move |this, _, window, cx| this.reset_adjust_for(ch, window, cx))))
-                .child(primary_btn("btn-replace-image", "换一张图替换", self.busy || self.project.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.start_pick_replace_image(window, cx)))),
+                .child(outline_btn("btn-replace-image", "拍照重写这个字", self.busy || self.project.is_none())
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_photo_for_sheet(Some(ch), cx)))),
             )
             .into_any_element()
     }

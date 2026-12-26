@@ -1,12 +1,13 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use gpui_kit::component::input::Input;
 
 mod actions;
 mod logic;
 mod page_import;
 mod page_library;
 mod page_name;
+pub mod photo_sheet;
+pub mod prompt_font_ui;
 pub mod render_img;
 pub mod schematic;
 pub mod studio;
@@ -14,18 +15,19 @@ pub mod theme;
 mod ui_parts;
 
 pub use logic::{Filter, Step};
-pub use studio::{AppModal, StudioApp, starter_daily_chars, starter_small_chars};
+pub use studio::{StudioApp, starter_daily_chars, starter_small_chars};
 
 use logic::Step as NavStep;
-use theme::{CINNABAR, INK, PAPER, PINE, RULE, SHEET, SOFT_PINE_BG};
+use theme::{CINNABAR, INK, MUTED, PAPER, PINE, RULE, SHEET, SOFT_PINE_BG};
 use ui_parts::*;
 
 impl Render for StudioApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 后台任务完成后需要 Window 才能同步滑块值的操作在这里执行
+        // 后台任务完成后需要 Window 才能同步滑块值/创建输入框的操作在这里执行
         if let Some(ch) = self.pending_slider_sync.take() {
             self.select_char(ch, window, cx);
         }
+        self.flush_pending_photo_open(window, cx);
 
         // 顶栏
         let top_bar = div()
@@ -33,7 +35,8 @@ impl Render for StudioApp {
             .bg(rgb(SHEET)).border_b_1().border_color(rgb(RULE))
             .flex().items_center().justify_between()
             .child(
-                div().flex().items_baseline().gap_4()
+                div().flex().items_center().gap_3()
+                    .child(img(crate::render_img::app_icon_image()).w(px(30.)).h(px(30.)))
                     .child(div().text_size(px(19.)).text_color(rgb(PINE)).font_weight(FontWeight::SEMIBOLD).child("手写字体工坊"))
                     .child(muted_text(self.project.as_ref().map(|p| format!("{} · {}", p.meta.family_zh, p.meta.ps_name)).unwrap_or_else(|| "本地离线 · 零 OCR".into()))),
             )
@@ -102,14 +105,32 @@ impl Render for StudioApp {
                             ))
                             .child(muted_text(progress_label))
                             .child(div().w(px(170.)).h(px(4.)).bg(rgb(RULE)).rounded_full()
-                                .child(div().w(px(170. * ratio)).h(px(4.)).bg(rgb(PINE)).rounded_full())),
+                                .child(sidebar_progress_bar(ratio, self.progress_anim))),
                     )
                     .child(steps_col),
             )
             .child(
-                div().pt_2()
+                div().pt_2().flex().flex_col().gap_2()
                     .child(outline_btn("btn-open-help", "打印和扫描小贴士", false)
-                        .on_click(cx.listener(|this, _, _, cx| { this.show_help_overlay = true; cx.notify(); }))),
+                        .on_click(cx.listener(|this, _, _, cx| { this.show_help_overlay = true; cx.notify(); })))
+                    .child(
+                        div().border_t_1().border_color(rgb(RULE)).pt_2().flex().flex_col().gap_1()
+                            .child(div().flex().items_center().gap_2()
+                                .child(img(crate::render_img::app_icon_image()).w(px(20.)).h(px(20.)))
+                                .child(div().text_size(px(12.)).text_color(rgb(PINE)).font_weight(FontWeight::MEDIUM)
+                                    .child(format!("手写字体工坊 v{}", env!("CARGO_PKG_VERSION")))))
+                            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("把纸上的手写字做成能安装打字的字体。不自动猜字，全程本地离线。"))
+                            .child(div().text_size(px(12.)).text_color(rgb(INK)).child("作者：骆庚"))
+                            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("github.com/luo-geng/font_builder"))
+                            .child(div().flex().gap_2().pt_1()
+                                .child(outline_btn("btn-open-repo", "打开仓库", false)
+                                    .on_click(|_, _, cx| cx.open_url("https://github.com/luo-geng/font_builder")))
+                                .child(outline_btn("btn-copy-repo", "复制地址", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string("https://github.com/luo-geng/font_builder".into()));
+                                        this.set_status("已复制仓库地址：https://github.com/luo-geng/font_builder", false, cx);
+                                    })))),
+                    ),
             );
 
         let page: AnyElement = match self.step {
@@ -143,31 +164,19 @@ impl Render for StudioApp {
                     .child(body_text("2. 写字时把字的底部落在格子里靠下的横基线附近，字的大小会照你纸上写的样子保留。"))
                     .child(body_text("3. 推荐 300 DPI 灰度或彩色模式扫描。不要用 1-bit 黑白二值模式，容易丢掉浅色细笔道。"))
                     .child(body_text("4. 想多写几次挑最好看的一笔？直接导入多张，默认会把新写法留作「第 2 次」，在单字检查器里一键切换。"))
-                    .child(muted_text("提示字采用霞鹜文楷字形绘制为矢量图形（SIL Open Font License 1.1），任何 PDF 阅读器都能显示。"))
+                    .child(body_text("5. 临时只补一个字？在「收手迹」点「拍照补一个字」或直接拖入照片。别用红笔/橙笔写（红通道会把红色滤掉）；iPhone HEIC 照片先截图再粘贴。"))
+                    .child(muted_text("提示字默认用霞鹜文楷（SIL Open Font License 1.1），也可在「印字帖」换本机其他字体；都只画矢量轮廓不嵌字体，任何阅读器都能显示。"))
                     .child(primary_btn("btn-help-ok", "知道了", false)
                         .on_click(cx.listener(|this, _, _, cx| { this.show_help_overlay = false; cx.notify(); })))
                     .into_any_element(),
             ));
         }
 
-        // 覆盖层：单图替换确认（必须用户确认字符）
-        if let Some(AppModal::ReplaceImage { image_path }) = self.modal.clone() {
-            let fname = image_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            root = root.child(modal_backdrop(
-                "modal-cancel-backdrop",
-                div().flex().flex_col().gap_3()
-                    .child(section_title("确认图片对应的字符"))
-                    .child(body_text(format!("图片「{fname}」会被放进字体里。")))
-                    .child(muted_text("请确认图片里写的就是下面输入的这个字。软件不会自动识别图片文字。"))
-                    .child(Input::new(&self.replace_input).id("input-replace-char"))
-                    .child(div().flex().gap_3().pt_2()
-                        .child(primary_btn("modal-confirm-replace", "确认并替换", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm_replace_image(cx))))
-                        .child(outline_btn("modal-cancel-replace", "取消", false)
-                            .on_click(cx.listener(|this, _, _, cx| { this.modal = None; cx.notify(); }))),
-                    )
-                    .into_any_element(),
-            ));
+        if let Some(el) = self.render_photo_sheet_overlay(window, cx) {
+            root = root.child(el);
+        }
+        if let Some(el) = self.render_prompt_font_picker_overlay(cx) {
+            root = root.child(el);
         }
 
         root
@@ -186,5 +195,28 @@ fn modal_backdrop(_id: &str, card_content: AnyElement) -> AnyElement {
                 .child(card_content),
         )
         .into_any_element()
+}
+
+/// 自带卡片样式的宽面板覆盖层容器（只做半透明背板与居中，不限制卡片宽度）。
+pub(crate) fn overlay_center(card_content: AnyElement) -> AnyElement {
+    div()
+        .absolute().inset_0()
+        .bg(gpui_kit::rgba(0x1E2A3255))
+        .flex().items_center().justify_center()
+        .child(card_content)
+        .into_any_element()
+}
+
+/// 左栏进度条：收进新字时 320ms 平滑过渡宽度；平时静态渲染不播动画。
+fn sidebar_progress_bar(ratio: f32, anim: Option<(f32, f32)>) -> AnyElement {
+    let bar = div().w(px(170. * ratio)).h(px(4.)).bg(rgb(PINE)).rounded_full();
+    match anim.filter(|(a, b)| (a - b).abs() > 0.0001) {
+        Some((from_r, to_r)) => bar.with_animation(
+            SharedString::from(format!("sidebar-progress-{to_r:.4}")),
+            Animation::new(std::time::Duration::from_millis(320)).with_easing(ease_in_out),
+            move |el: Div, d: f32| el.w(px(170. * (from_r + (to_r - from_r) * d))),
+        ).into_any_element(),
+        None => bar.into_any_element(),
+    }
 }
 

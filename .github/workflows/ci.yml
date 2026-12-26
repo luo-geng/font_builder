@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
 
 jobs:
@@ -15,7 +15,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # rust-toolchain.toml 固定 1.101.0，rustup 自动安装对应工具链
+      # rust-toolchain.toml 指定 stable，这里先更新确保 runner 预装的 stable 不落后于 GPUI 要求的最低版本
+      - name: 更新 Rust stable 工具链
+        run: rustup update stable
       - name: Linux 安装 poppler-utils（提示字阅读器对照测试使用）
         if: matrix.os == 'ubuntu-22.04'
         run: sudo apt-get update && sudo apt-get install -y poppler-utils
@@ -27,6 +29,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - name: 更新 Rust stable 工具链
+        run: rustup update stable
       - name: 安装 GPUI Linux 编译依赖
         run: |
           sudo apt-get update

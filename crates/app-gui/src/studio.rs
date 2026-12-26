@@ -9,18 +9,13 @@ use gpui_kit::*;
 use kurbo::BezPath;
 
 use core_model::{
-    ConflictPolicy, GlyphEntry, Project, codepoint_key, sanitize_ps_name,
+    ConflictPolicy, GlyphEntry, Project, codepoint_key,
 };
 use core_template::{ascii_set, dedupe_writable, get_preset, hanzi_level1, zh_punctuation_set, Preset};
 
 use crate::logic::{
     Filter, Step, safe_dir_name, target_chars_from_map,
 };
-
-#[derive(Clone)]
-pub enum AppModal {
-    ReplaceImage { image_path: PathBuf },
-}
 
 pub struct PendingPage {
     pub pdf_page_index: usize,
@@ -52,10 +47,16 @@ pub struct StudioApp {
     pub busy: bool,
     pub last_exported_pdf: Option<PathBuf>,
     pub last_exported_font: Option<PathBuf>,
-    pub modal: Option<AppModal>,
+    pub photo_sheet: Option<crate::photo_sheet::PhotoSheet>,
+    pub pending_photo_open: Option<(crate::photo_sheet::PendingPhotoData, Option<char>)>,
+    pub prompt_font_picker: Option<crate::prompt_font_ui::PromptFontPicker>,
+    /// 收进字库后左栏进度条的过渡区间 (旧比例, 新比例)，用 GPUI 原生动画平滑过渡。
+    pub progress_anim: Option<(f32, f32)>,
+    /// 刚通过拍照补字入库的字符：在网格里给 900ms 松绿细框定位回执。
+    pub just_added_char: Option<char>,
     pub show_help_overlay: bool,
-    /// 默认项目保存根目录覆盖（默认 ~/手写字体工坊）；测试传入临时目录保持环境干净。
-    pub projects_root_override: Option<PathBuf>,
+    /// 新建项目的保存父目录（用户在「起名字」页可改）；默认系统「文档/手写字体工坊」。
+    pub save_dir: PathBuf,
 
     pub import_batches: Vec<PendingBatch>,
 
@@ -63,7 +64,6 @@ pub struct StudioApp {
     pub name_en: Entity<InputState>,
     pub chars_input: Entity<TextareaState>,
     pub phrase_input: Entity<InputState>,
-    pub replace_input: Entity<InputState>,
 
     pub s_scale: Entity<SliderState>,
     pub s_offx: Entity<SliderState>,
@@ -102,7 +102,6 @@ impl StudioApp {
         let starter: String = starter_small_chars().into_iter().collect();
         let chars_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("粘贴或输入想写的字（自动去重，空格无需手写）").default_value(starter).rows(5));
         let phrase_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入一句话试试你的笔迹……").default_value("山河故人，来日方长。"));
-        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入 1 个字符确认"));
 
         let s_scale = cx.new(|_| SliderState::new().min(0.5).max(1.6).step(0.01).default_value(1.0f32));
         let s_offx = cx.new(|_| SliderState::new().min(-200.0).max(200.0).step(5.0).default_value(0.0f32));
@@ -114,6 +113,13 @@ impl StudioApp {
             cx.notify();
         }));
         subscriptions.push(cx.subscribe(&phrase_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| {
+            cx.notify();
+        }));
+        // 中英文名变化时刷新新建面板上的「保存位置」路径预览
+        subscriptions.push(cx.subscribe(&name_zh, |_this: &mut Self, _e, _ev: &InputEvent, cx| {
+            cx.notify();
+        }));
+        subscriptions.push(cx.subscribe(&name_en, |_this: &mut Self, _e, _ev: &InputEvent, cx| {
             cx.notify();
         }));
 
@@ -148,11 +154,15 @@ impl StudioApp {
             busy: false,
             last_exported_pdf: None,
             last_exported_font: None,
-            modal: None,
+            photo_sheet: None,
+            pending_photo_open: None,
+            prompt_font_picker: None,
+            progress_anim: None,
+            just_added_char: None,
             show_help_overlay: false,
-            projects_root_override: None,
+            save_dir: crate::logic::default_projects_root(),
             import_batches: Vec::new(),
-            name_zh, name_en, chars_input, phrase_input, replace_input,
+            name_zh, name_en, chars_input, phrase_input,
             s_scale, s_offx, s_offy, s_adv,
             live_adjust: None,
             pending_slider_sync: None,
@@ -189,7 +199,9 @@ impl StudioApp {
         self.refresh_from_project();
         self.import_batches.clear();
         self.selected_char = None;
-        self.modal = None;
+        self.photo_sheet = None;
+        self.prompt_font_picker = None;
+        self.just_added_char = None;
         let done = self.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
         self.step = if done > 0 { Step::Library } else { Step::Print };
         self.status = Some((format!("已打开项目（目录 {root_str}）"), false));
@@ -201,8 +213,8 @@ impl StudioApp {
         let fz = self.name_zh.read(cx).value().to_string();
         let fe = self.name_en.read(cx).value().to_string();
         let fz = if fz.trim().is_empty() { fe.clone() } else { fz };
-        let ps = sanitize_ps_name(if fe.trim().is_empty() { "MyHandwriting" } else { &fe });
-        let p = Project::create(dir, &fz, &fe, &ps)?;
+        // ps_name 交给 Project::create 内部统一 sanitize 一次，避免预清洗导致 -Regular 叠加两次
+        let p = Project::create(dir, &fz, &fe, &fe)?;
         self.project = Some(Arc::new(p));
         self.glyphs = BTreeMap::new();
         self.import_batches.clear();
@@ -237,6 +249,9 @@ impl StudioApp {
     }
 
     pub fn select_char(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_char != Some(ch) {
+            self.just_added_char = None;
+        }
         self.selected_char = Some(ch);
         self.live_adjust = None;
         let (adv, ox, oy, sc) = self.stored_adjust_for(ch);

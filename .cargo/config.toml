@@ -1,4 +1,0 @@
-# Linux x86_64 本机若缺 libxkbcommon-x11 的 -dev 软链，可在 target/syslibs 放本地软链后自动找到。
-# 正常安装 libxkbcommon-x11-dev 的系统也不会受影响（目录不存在时 rustc 忽略）。
-[target.x86_64-unknown-linux-gnu]
-rustflags = ["-L", "native=target/syslibs"]
