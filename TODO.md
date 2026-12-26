@@ -26,7 +26,7 @@
 
 ## 阶段 3：开源发布与三平台 CI
 - [x] LICENSE、README（使用步骤、打印扫描指南、未签名放行说明）、关于页 OFL 声明
-- [x] GitHub Actions（YAML 已写好；尚未打 tag 实跑远程流水线）：Linux/Windows/macOS 核心测试 + release 打包（NSIS setup.exe / app+icns+dmg / deb+rpm，Rust 用 stable）
+- [x] GitHub Actions：Linux/Windows/macOS 核心测试 + release 打包（NSIS setup.exe / app+icns+dmg / deb+rpm，Rust 用 stable）。已通过 `workflow_dispatch` 在 GitHub 三平台 runner 实测构建打包全绿（Run #51994842685，四份成品已下载回 Mac 验货；未打 tag、未发布 Release）。
 
 ## 增量体验完善（本次已落地）
 - [x] Rust 改用 `stable` 稳定工具链（CI 同步更新）；清理机器私有 `.cargo/config.toml` 与 `/home/...` 文档残留
