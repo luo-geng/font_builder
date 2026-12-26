@@ -22,7 +22,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             label: windows-x86_64
             pkg_name: handwriting-font-studio-windows-x86_64-setup.exe
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             label: macos-arm64
             pkg_name: handwriting-font-studio-macos-arm64.dmg
