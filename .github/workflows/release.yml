@@ -63,18 +63,32 @@ jobs:
           REQUIRE_RPM: "1"
         run: bash scripts/package_linux.sh "target/$BUILD_TARGET/release/handwriting-font-studio" "$VERSION_RAW" dist-linux
 
-      - name: 安装 NSIS 3.10 官方便携包（固定版本 + 固定 SHA256 校验，不执行第三方安装脚本）
+      - name: 清理 macOS 编译用不到的模拟器运行时与旧版 Xcode（防磁盘满导致 hdiutil 失败）
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set +e
+          echo "=== 清理前磁盘 ==="
+          df -h /
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* /Library/Developer/CoreSimulator/Volumes/* "$HOME/Library/Developer/CoreSimulator/Caches/"* || true
+          CUR_XCODE=$(dirname "$(dirname "$(xcode-select -p 2>/dev/null)")")
+          for x in /Applications/Xcode*.app; do
+            if [ -d "$x" ] && [ "$x" != "$CUR_XCODE" ]; then sudo rm -rf "$x"; fi
+          done
+          echo "=== 清理后磁盘 ==="
+          df -h /
+
+      - name: 从仓库内置官方包安装 NSIS 3.10（固定 SHA256 校验，零联网下载、不执行第三方脚本）
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         env:
           NSIS_SHA256: fcdce3229717a2a148e7cda0ab5bdb667f39d8fb33ede1da8dabc336bd5ad110
         run: |
           $ErrorActionPreference = "Stop"
-          $zip = Join-Path $env:RUNNER_TEMP "nsis-3.10.zip"
+          $zip = Join-Path (Get-Location).Path "third_party\nsis-3.10.zip"
           $dst = Join-Path $env:RUNNER_TEMP "nsis-official"
-          Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.10/nsis-3.10.zip" -OutFile $zip
           $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-          if ($actual -ne $env:NSIS_SHA256) { throw "NSIS zip SHA256 校验失败：期望 $($env:NSIS_SHA256)，实际 $actual" }
+          if ($actual -ne $env:NSIS_SHA256) { throw "内置 NSIS zip SHA256 校验失败：期望 $($env:NSIS_SHA256)，实际 $actual" }
           Expand-Archive -LiteralPath $zip -DestinationPath $dst -Force
           $nsisBinDir = Join-Path $dst "nsis-3.10"
           if (-not (Test-Path -LiteralPath (Join-Path $nsisBinDir "makensis.exe"))) { throw "解压后未找到根目录 makensis.exe 启动器" }
