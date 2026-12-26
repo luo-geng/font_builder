@@ -1,53 +1,65 @@
-﻿# 统一的 Windows 打包脚本：调用 NSIS 生成安装器 setup.exe（不打 .zip）。
-# 用法（PowerShell）：
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_windows.ps1 -Version v0.1.0
-# 前置依赖：先执行 cargo build --release -p app-gui --bin handwriting-font-studio，并安装 NSIS（winget install NSIS.NSIS）。
-param(
-    [string]$Version = "0.1.0",
-    [string]$OutFile = ""
-)
-
-$ErrorActionPreference = "Stop"
-
-$ver = $Version.TrimStart('v')
-$ver = ($ver -replace '[^0-9.]', '')
-if ($ver -notmatch '^\d+\.\d+') { $ver = "0.1.0" }
-
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+﻿# 统一的 Windows 打包脚本：调用 NSIS 生成安装器 setup.exe（不打 .zip）。
+# 用法（PowerShell）：
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_windows.ps1 -Version v0.1.0
+# 前置依赖：先执行 cargo build --release -p app-gui --bin handwriting-font-studio，并安装 NSIS（winget install NSIS.NSIS）。
+param(
+    [string]$Version = "0.1.0",
+    [string]$OutFile = "",
+    [string]$BinPath = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$ver = $Version.TrimStart('v')
+$ver = ($ver -replace '[^0-9.]', '')
+if ($ver -notmatch '^\d+\.\d+') { $ver = "0.1.0" }
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($BinPath)) {
     $binPath = Join-Path $repoRoot "target\release\handwriting-font-studio.exe"
+} elseif (-not [System.IO.Path]::IsPathRooted($BinPath)) {
+    $binPath = Join-Path (Get-Location).Path $BinPath
 } else {
     $binPath = $BinPath
-}
-if (-not (Test-Path $binPath)) {
-    throw "找不到 release 二进制：$binPath。请先运行 cargo build --release -p app-gui --bin handwriting-font-studio"
-}
-
-if ([string]::IsNullOrWhiteSpace($OutFile)) {
-    $OutFile = Join-Path $repoRoot "dist\handwriting-font-studio-windows-x86_64-setup.exe"
-}
-$outDir = Split-Path -Parent $OutFile
-if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
-
-# 定位 makensis：先找 PATH，再找默认安装目录
-$nsisCmd = Get-Command makensis -ErrorAction SilentlyContinue
-if ($nsisCmd) {
-    $makensis = $nsisCmd.Source
-} else {
-    $candidates = @(
-        "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
-        "$env:ProgramFiles\NSIS\makensis.exe",
-        "$env:LOCALAPPDATA\Programs\NSIS\makensis.exe"
-    )
-    $makensis = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-}
-if (-not $makensis) {
-    throw "未找到 NSIS 编译器 makensis.exe。请先安装 NSIS：winget install NSIS.NSIS（或到 https://nsis.sourceforge.io/ 下载安装）"
-}
-
-$nsiScript = Join-Path $PSScriptRoot "installer_windows.nsi"
-& $makensis /V2 "/DVERSION=$ver" "/DOUTFILE=$OutFile" $nsiScript
-if ($LASTEXITCODE -ne 0) {
-    throw "makensis 打包失败（退出码 $LASTEXITCODE）"
-}
-Write-Host "[OK] Windows 安装器已生成（版本 $ver）：$OutFile" -ForegroundColor Green
+}
+if (-not (Test-Path -LiteralPath $binPath)) {
+    throw "找不到 release 二进制：$binPath。请先运行 cargo build --release -p app-gui --bin handwriting-font-studio"
+}
+
+if ([string]::IsNullOrWhiteSpace($OutFile)) {
+    $outFull = Join-Path $repoRoot "dist\handwriting-font-studio-windows-x86_64-setup.exe"
+} elseif ([System.IO.Path]::IsPathRooted($OutFile)) {
+    $outFull = $OutFile
+} else {
+    $outFull = Join-Path (Get-Location).Path $OutFile
+}
+$outDir = Split-Path -Parent $outFull
+if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
+
+# 定位 makensis：先找 PATH，再找默认安装目录
+$nsisCmd = Get-Command makensis -ErrorAction SilentlyContinue
+if ($nsisCmd) {
+    $makensis = $nsisCmd.Source
+} else {
+    $candidates = @(
+        "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+        "$env:ProgramFiles\NSIS\makensis.exe",
+        "$env:LOCALAPPDATA\Programs\NSIS\makensis.exe"
+    )
+    $makensis = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+}
+if (-not $makensis) {
+    throw "未找到 NSIS 编译器 makensis.exe。请先安装 NSIS：winget install NSIS.NSIS（或到 https://nsis.sourceforge.io/ 下载安装）"
+}
+
+$nsiScript = Join-Path $PSScriptRoot "installer_windows.nsi"
+Push-Location $repoRoot
+try {
+    & $makensis /V2 "/DVERSION=$ver" "/DOUTFILE=$outFull" "/DREPO_ROOT=$repoRoot" $nsiScript
+    if ($LASTEXITCODE -ne 0) {
+        throw "makensis 打包失败（退出码 $LASTEXITCODE）"
+    }
+} finally {
+    Pop-Location
+}
+Write-Host "[OK] Windows 安装器已生成（版本 $ver）：$outFull" -ForegroundColor Green

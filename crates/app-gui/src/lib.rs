@@ -17,6 +17,28 @@ mod ui_parts;
 pub use logic::{Filter, Step};
 pub use studio::{StudioApp, starter_daily_chars, starter_small_chars};
 
+gpui_kit::actions!(app_gui, [QuitApp]);
+
+/// 统一注册「关闭窗口即退出」与快捷键退出（不加菜单、不在界面额外放按钮）：
+/// - 原生窗口关闭按钮（macOS 左上角红叉，Windows / Linux 右上角 ×）：关闭最后一个窗口时退出整个进程，
+///   不再只是关窗把进程留在 Dock 里；
+/// - Mac `Cmd+Q`（Windows / Linux 兼容 `Ctrl+Q`）：全局快捷键直接退出。
+pub fn setup_quit_behavior(cx: &mut App) {
+    cx.on_action(|_: &QuitApp, cx| cx.quit());
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("ctrl-q", QuitApp, None),
+    ]);
+    // on_window_closed 返回的 Subscription 必须 detach 保活，否则临时变量 Drop 会立即退订。
+    // 回调触发时被关窗口已从 cx.windows() 移除；列表为空说明最后一个窗口刚被关上。
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+}
+
 use logic::Step as NavStep;
 use theme::{CINNABAR, INK, MUTED, PAPER, PINE, RULE, SHEET, SOFT_PINE_BG};
 use ui_parts::*;

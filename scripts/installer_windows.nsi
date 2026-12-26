@@ -4,7 +4,10 @@
 
 !define APP_NAME "手写字体工坊"
 !define APP_EXE "handwriting-font-studio.exe"
-!define REPO_DIR "${__DIR__}\.."
+!ifndef REPO_ROOT
+  !define REPO_ROOT "${__DIR__}\.."
+!endif
+!define REPO_DIR "${REPO_ROOT}"
 !define REPO_URL "https://github.com/luo-geng/font_builder"
 
 !ifndef VERSION

@@ -52,6 +52,8 @@
 
 ## 下载预编译包与未签名提示（macOS / Windows）
 
+**怎么退出软件**：直接点窗口左上角的红色关闭按钮（Windows / Linux 是右上角的 × 关闭按钮），或者按快捷键 `Cmd+Q`（Windows / Linux 为 `Ctrl+Q`）——整个程序会直接退出，不会只关掉窗口还把进程留在 Dock 或后台里。
+
 开源版本在 GitHub Releases 提供（**只发安装包本身，不额外套 `.zip`**）：
 
 - **Windows**：`handwriting-font-studio-windows-x86_64-setup.exe`（NSIS 安装器：双击按向导安装，默认装在当前用户目录 `$LOCALAPPDATA\Programs` 下**不需要管理员权限**，自动建桌面与开始菜单快捷方式，可在控制面板/系统设置里卸载；卸载不会动你的字体项目文件夹）。
