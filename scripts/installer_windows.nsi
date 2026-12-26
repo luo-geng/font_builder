@@ -26,7 +26,6 @@ Name "${APP_NAME}"
 OutFile "${OUTFILE}"
 InstallDir "$PROGRAMFILES64\${INSTALL_DIR_NAME}"
 RequestExecutionLevel admin
-SetRegView 64
 ShowInstDetails show
 
 !define MUI_ICON "${REPO_DIR}\assets\icon.ico"
@@ -49,6 +48,7 @@ ShowInstDetails show
 Section "主程序" SecMain
   ; 为所有用户安装：快捷方式与开始菜单写到公共位置（所有 Windows 账户可见）
   SetShellVarContext all
+  SetRegView 64
   SetOutPath "$INSTDIR"
   File /oname=${APP_EXE} "${BIN_FILE}"
   File "${REPO_DIR}\LICENSE"

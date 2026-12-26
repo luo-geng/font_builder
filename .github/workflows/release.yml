@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -63,12 +63,23 @@ jobs:
           REQUIRE_RPM: "1"
         run: bash scripts/package_linux.sh "target/$BUILD_TARGET/release/handwriting-font-studio" "$VERSION_RAW" dist-linux
 
-      - name: 安装 NSIS（windows-2025 镜像未预装 makensis，用自带 Chocolatey 安装）
+      - name: 安装 NSIS 3.10 官方便携包（固定版本 + 固定 SHA256 校验，不执行第三方安装脚本）
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
+        env:
+          NSIS_SHA256: fcdce3229717a2a148e7cda0ab5bdb667f39d8fb33ede1da8dabc336bd5ad110
         run: |
-          choco install nsis -y --no-progress
-          if ($LASTEXITCODE -ne 0) { throw "choco 安装 NSIS 失败" }
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "nsis-3.10.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "nsis-official"
+          Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.10/nsis-3.10.zip" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $env:NSIS_SHA256) { throw "NSIS zip SHA256 校验失败：期望 $($env:NSIS_SHA256)，实际 $actual" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dst -Force
+          $nsisBinDir = Join-Path $dst "nsis-3.10"
+          if (-not (Test-Path -LiteralPath (Join-Path $nsisBinDir "makensis.exe"))) { throw "解压后未找到根目录 makensis.exe 启动器" }
+          # 用 GITHUB_PATH 把根目录（含正确 NSISDIR 解析的 makensis.exe 启动器）加入后续步骤 PATH
+          Add-Content -Path $env:GITHUB_PATH -Value $nsisBinDir
 
       - name: 打包 Windows NSIS 安装器（setup.exe，不打 zip）
         if: matrix.target == 'x86_64-pc-windows-msvc'
@@ -102,6 +113,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: 下载所有平台安装包
         uses: actions/download-artifact@v4
