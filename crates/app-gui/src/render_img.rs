@@ -149,6 +149,11 @@ impl ttf_parser::OutlineBuilder for OutlineToBez {
     fn close(&mut self) { self.bez.close_path(); self.cur = self.start; }
 }
 
+fn ref_upem() -> f64 {
+    ref_cache().faces.get_or_init(|| ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).ok())
+        .as_ref().map(|f| f.units_per_em() as f64).unwrap_or(1000.0)
+}
+
 pub fn ref_glyph_bez(ch: char) -> Option<(BezPath, Rect)> {
     if let Some(hit) = ref_cache().map.lock().ok().and_then(|m| m.get(&ch).cloned()) {
         return hit;
@@ -259,11 +264,11 @@ pub fn render_typing_strip(
                 let dst_y = (base_y - base_in_patch).round() as i32;
                 blit_mask(&mut buf, &mask, dst_x, dst_y, [0x1E, 0x2A, 0x32], 1.0);
             } else if *ch != ' ' {
-                if let Some((rbez, rb)) = ref_glyph_bez(*ch) {
-                    let rs = (760.0 * scale_k) / (rb.height().max(100.0));
-                    let cx = x_cursor + (*adv as f64 * scale_k) / 2.0;
-                    let gx_center = (rb.x0 + rb.x1) / 2.0;
-                    let local = map_translate_scale(&rbez, cx, base_y, rs, gx_center, rb.y0);
+                // 缺字参照提示也必须用固定 em 缩放 + 字体原生基线/原点，绝不按紧框高度拉伸：
+                // 否则逗号句号的小墨点会被放大成汉字那么高。
+                if let Some((rbez, _)) = ref_glyph_bez(*ch) {
+                    let s_unit = scale_k * (1000.0 / ref_upem());
+                    let local = map_elements(&rbez, &|pt| Point::new(x_cursor + pt.x * s_unit, base_y - pt.y * s_unit));
                     let mask = render_bez_mask(&local, Affine::IDENTITY, w, h);
                     overlay_mask(&mut buf, &mask, [0xB0, 0xBD, 0xB7], 0.9);
                 }
@@ -273,11 +278,6 @@ pub fn render_typing_strip(
     }
 
     (buf, missing)
-}
-
-fn map_translate_scale(bez: &BezPath, cx: f64, base_y: f64, s: f64, gx_center: f64, glyph_y_min: f64) -> BezPath {
-    // 参照字底部略落在基线上方一点点，水平居中在字宽内
-    map_elements(bez, &|p| Point::new(cx + (p.x - gx_center) * s, base_y - (p.y - glyph_y_min) * s - 8.0 * s))
 }
 
 fn map_elements(src: &BezPath, f: &impl Fn(Point) -> Point) -> BezPath {
