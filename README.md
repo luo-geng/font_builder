@@ -159,21 +159,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_windows.ps1
 | Linux `.deb` / `.rpm` 的版本号 | `package_linux.sh` 默认取 `Cargo.toml` version |
 | Windows 安装器与「设置 → 应用」里的版本号 | `package_windows.ps1` 默认取 `Cargo.toml` version → 传给 NSIS `DisplayVersion` |
 
-**以后每次升级发版只需四步**（把 `0.2.0` 换成你想发的版本号）：
+**CI 触发与手动测试规则（本项目已拍板）**：
+- **PR 只允许合到 `dev`**：`ci.yml` 只在「目标分支是 `dev` 的 Pull Request」或「`main` 分支 push」时自动跑测试；**平时往 `dev` 推代码不会触发 CI**。
+- **想手动跑测试**：本地直接跑上面的 `cargo test ...` 和 `cargo test -p app-gui`；或在 GitHub 网页 **Actions → CI → Run workflow** 选 `dev` 手动跑一次（`ci.yml` 已开启 `workflow_dispatch`）。
+- **合并到 `main` 与发布版本由你自己执行**：下面打 tag 发布 `v0.2.0` 的命令请在你确认代码合并好后自己复制运行（AI 不替你合并 `main`、不替你推发布 tag；只有当你当次明确要求代发某个版本时才代发）。
+
+**以后每次升级发版步骤**（把 `0.2.0` 换成你想发的版本号，命令由你自己执行）：
 
 ```bash
-# 1. 改根目录 Cargo.toml 的 version = "0.2.0"
-# 2. 本地跑测试确认没问题后提交，推送到 dev
+# 1. 改根目录 Cargo.toml 的 version = "0.2.0"，跑本地测试后提交推送（或走 PR 合到 dev）
 cargo test -p core-model -p core-template -p core-vision -p core-vector -p core-font
 git add Cargo.toml Cargo.lock
 git commit -m "release: v0.2.0"
 git push origin dev
 
-# 3. 打同名标签 v0.2.0（必须带 v 前缀，且与 Cargo.toml 完全一致）并推送
-git tag v0.2.0
+# 2. 合并到 main（或在你决定发布的分支上），自己打同名标签 v0.2.0 并推送触发发布
+git tag -a v0.2.0 -m "手写字体工坊 v0.2.0"
 git -c http.version=HTTP/1.1 -c http.postBuffer=10485760 push origin v0.2.0
 ```
-（这条 git push 参数是给走本地代理的网络防 HTTP/2 断流用的；如果你的网络直连正常，普通 `git push origin v0.2.0` 也可以。）
+（推 tag 那条 git 参数是给走本地代理的网络防 HTTP/2 断流用的；如果你的网络直连正常，普通 `git push origin v0.2.0` 也可以。）
 
 推送 tag 后 `release.yml` 会先在每个平台**校验 tag 是否等于 `v` + `Cargo.toml` version**：如果你改了 tag 却忘了改 `Cargo.toml`（例如 tag 写 `v0.3.0` 但 `Cargo.toml` 还是 `0.2.0`），流水线会立刻报错拒绝发布，不会把界面版本和安装包版本做成不一样的。
 

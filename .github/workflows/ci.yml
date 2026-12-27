@@ -1,9 +1,13 @@
 name: CI
 
 on:
+  # 日常往 dev 推送不触发 CI；PR 目标分支只允许 dev（非 dev 的 PR 不自动跑）
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
+    branches: [dev]
+  # 用户需要时可在 GitHub Actions 网页手动点 Run workflow 跑测试
+  workflow_dispatch:
 
 jobs:
   core-tests:

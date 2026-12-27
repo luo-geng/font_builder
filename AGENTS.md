@@ -13,6 +13,7 @@
 - **GUI 栈**：`gpui-kit = "=1.1.0"`（长桥 GPUI Kit，锁定精确版本，默认后端即上游 `gpui =0.3.0`）。**只用这一个后端**，不混开 `gpui-fast` / `gpui-pre` 之外的第二渲染核心。UI 直接调用同进程的 Rust 核心 crate，禁止加 IPC/JSON 桥接层。升级 gpui-kit 必须单独立项并跑全量测试。
 - **许可证与分发**：本项目代码采用 **MIT**（`LICENSE`，`Cargo.toml` workspace `license = "MIT"`）。第三方代码组件各遵其许可：GPUI / GPUI Kit 为 Apache-2.0（随包分发 `LICENSES/Apache-2.0.txt` 与 `LICENSES/ThirdParty-Notices.md`）。霞鹜文楷 **v1.530**（`LXGWWenKai-Regular.ttf` 仅 `include_bytes!` 内嵌供读轮廓，SIL OFL 1.1 + 保留字体名附加许可，见 `LICENSES/OFL-LXGWWenKai.txt`），只把轮廓画成矢量图形印在 PDF 里，**不得把修改/子集版作为独立桌面字体分发**。**严禁把本机苹方（PingFang）等非自由字体文件打包进仓库或安装包**；但**运行时读取用户本机已安装/自选的字体文件画提示字轮廓**是允许的（字体不进安装包、不嵌 PDF、不离开用户电脑）。
 - **用户不会 Rust**：代码必须直白、模块小、注释解释「为什么」；所有行为靠自动化测试约束，不靠人工点界面猜。
+- **分支、PR 与发版纪律（用户拍板，AI 必须遵守）**：PR 只允许合到 `dev`（`ci.yml` 的 `pull_request.branches` 限定 `[dev]`）；**往 `dev` 推送代码不触发 CI**（`ci.yml` 的 `push` 只听 `main`），测试由用户本地 `cargo test` 或在 GitHub 网页手动 `workflow_dispatch` 运行；**合并到 `main`、打版本 tag 与推送发版一律由用户本人决定和亲自执行**，AI 不得擅自合并 `main`、打版本 tag 或推 tag 发布（只有用户当次明确要求代发某版本时才执行该次发版）。打 `v*` tag 触发的 `release.yml` 自带测试与版本一致性校验，是正式发布的唯一自动测试+打包+发版通道。
 
 ## 2. 技术栈与依赖纪律
 
