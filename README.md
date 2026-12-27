@@ -3,7 +3,7 @@
 <p align="left">
   <a href="https://github.com/luo-geng/font_builder/releases/latest"><img src="https://img.shields.io/github/v/release/luo-geng/font_builder?style=for-the-badge&label=Latest%20Release&labelColor=1F4D3A&color=2E7D5B&logo=github&logoColor=white" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-1F4D3A?style=for-the-badge&labelColor=163A2B" alt="License: MIT" /></a>
-  <a href="https://github.com/luo-geng/font_builder/releases"><img src="https://img.shields.io/github/downloads/luo-geng/font_builder/total?style=for-the-badge&label=Downloads&color=2B4C3F&logo=github&logoColor=white" alt="Downloads" /></a>
+  <a href="https://github.com/luo-geng/font_builder/releases"><img src="https://img.shields.io/github/downloads/luo-geng/font_builder/total?style=for-the-badge&label=Downloads&color=2B4C3F&logo=github&logoColor=white&cacheSeconds=1800" alt="Downloads" /></a>
 </p>
 
 <p align="left">
