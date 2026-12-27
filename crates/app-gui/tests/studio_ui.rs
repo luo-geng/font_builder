@@ -225,7 +225,7 @@ async fn end_to_end_project_print_import_conflict_and_export(cx: &mut TestAppCon
         !view.read(app).busy && view.read(app).glyphs.contains_key(&codepoint_key('猫'))
     }).await;
     cx.update(|app| {
-        assert_eq!(view.read(app).selected_char, Some('猫'));
+        assert_eq!(view.read(app).single_selected_char(), Some('猫'));
         assert!(view.read(app).photo_sheet.is_none(), "收进字库后校样面板应关闭");
     });
 

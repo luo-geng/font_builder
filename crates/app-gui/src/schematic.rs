@@ -1,4 +1,4 @@
-//! 字帖局部放大样张示意图：与 PDF 共用 preset.prompt_rect_mm 几何，所见即所得。
+//! 字帖局部放大样张示意图：与 PDF 共用 `Preset::prompt_glyph_affine` 几何，所见即所得。
 
 use std::sync::Arc;
 
@@ -92,27 +92,29 @@ pub fn render_paper_detail_rgba(preset: &Preset, chars: &[char], prompt_font: Op
                 core_template::preset::GUIDE_DASH_MM, core_template::preset::GUIDE_GAP_MM, sub_gray);
             stroke_rect_px(&mut buf, bx, by, side, side, 2, [56, 66, 70]);
 
-            // 提示字：与 PDF 相同的 prompt_rect_mm 目标框映射（固定缩放，不按单字外框拉伸）
-            let idx = r as usize * preset.cols as usize + c as usize;
+            // 提示字：与 PDF 共用 prompt_glyph_affine（固定缩放 + 共享基线，不按单字墨迹底边对齐）
+            // 注意 idx 按示意图自身列数 cols（3 列）取前 6 个字，不能乘整页列数 preset.cols
+            let idx = r as usize * cols as usize + c as usize;
             if let Some(&ch) = chars.get(idx) {
                 if let Some((bez, upem)) = prompt_font_glyph_for(custom_face.as_ref(), ch) {
                     let b = kurbo::Shape::bounding_box(&bez);
                     if b.width() > 0.0 && b.height() > 0.0 {
-                        let r_mm = preset.prompt_rect_mm(r, c, b.width(), b.height(), upem);
-                        let rx = bx as f64 + (r_mm.x - box_mm.x) * px_per_mm;
-                        let ry = by as f64 + (r_mm.y_top - box_mm.y_top) * px_per_mm;
-                        let rw = r_mm.w * px_per_mm;
-                        let rh = r_mm.h * px_per_mm;
-                        // 固定缩放 + 墨迹左下 bbox 角精确映射到目标框左下角，所有提示字底部严格对齐
-                        let s = rw / b.width();
-                        let pw = (rw.ceil() as u32) + 10;
-                        let ph = (rh.ceil() as u32) + 10;
-                        let b_in_patch = ph as f64 - 5.0;
-                        let aff = kurbo::Affine::new([s, 0.0, 0.0, -s, 5.0 - b.x0 * s, b_in_patch + b.y0 * s]);
-                        let mask = core_vector::render_bez_mask(&bez, aff, pw, ph);
-                        let dst_x = (rx - 5.0).round() as i32;
-                        let dst_y = ((ry + rh) - b_in_patch).round() as i32;
-                        blit_mask(&mut buf, &mask, dst_x, dst_y, [36, 40, 46], 0.95);
+                        let mm_to_px = kurbo::Affine::new([
+                            px_per_mm, 0.0, 0.0, px_per_mm,
+                            bx as f64 - box_mm.x * px_per_mm,
+                            by as f64 - box_mm.y_top * px_per_mm,
+                        ]);
+                        let aff_px = mm_to_px * preset.prompt_glyph_affine(r, c, (b.x0 + b.x1) * 0.5, upem);
+                        let mut placed = bez.clone();
+                        placed.apply_affine(aff_px);
+                        let pb = kurbo::Shape::bounding_box(&placed);
+                        let pad = 4.0;
+                        let (ox, oy) = ((pb.x0 - pad).floor(), (pb.y0 - pad).floor());
+                        let pw = (pb.x1 - ox).ceil() as u32 + 2;
+                        let ph = (pb.y1 - oy).ceil() as u32 + 2;
+                        let local_aff = kurbo::Affine::translate((-ox, -oy)) * aff_px;
+                        let mask = core_vector::render_bez_mask(&bez, local_aff, pw, ph);
+                        blit_mask(&mut buf, &mask, ox as i32, oy as i32, [36, 40, 46], 0.95);
                     }
                 }
             }

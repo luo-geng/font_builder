@@ -183,26 +183,40 @@ fn generates_small_pdf_and_append_only_ids() {
 
 
 #[test]
-fn prompt_rect_mm_fits_strictly_inside_header_strip() {
-    // 模拟多种极端标点/字母外框（双引号窄高、逗号低矮下伸、星号居中、括号高长、汉字大块）
-    let cases: [(f64, f64); 6] = [
-        (110.0, 290.0),   // 双引号等窄高字符
-        (130.0, 220.0),   // 逗号小外框
-        (420.0, 460.0),   // 星号
-        (250.0, 880.0),   // 括号高长下伸
-        (760.0, 840.0),   // 汉字常规外框
-        (400.0, 700.0),   // 字母 g/y 下伸
-    ];
+fn prompt_glyph_baseline_alignment_fits_header_strip() {
+    use core_template::preset::PROMPT_BASELINE_ABOVE_BOX_FRAC;
+    use core_template::{PROMPT_FONT_TTF, outline_glyph_bez};
+    use kurbo::Shape;
+
+    let face = ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).unwrap();
+    let upem = face.units_per_em() as f64;
     for preset in all_presets() {
         for row in [0, 1, preset.rows - 1] {
             let b = preset.box_rect_mm(row, 0);
             let slot_top = b.y_top - preset.header_h_mm;
-            for (iw, ih) in cases {
-                let r = preset.prompt_rect_mm(row, 0, iw, ih, 1000.0);
-                assert!(r.bottom() <= b.y_top - 1.19, "{} 提示字离框顶间距不足 1.2mm：bottom={} box_top={}", preset.id, r.bottom(), b.y_top);
-                assert!(r.y_top >= slot_top - 1e-6, "{} 提示字顶部超出本行提示槽：top={} slot_top={}", preset.id, r.y_top, slot_top);
-                assert!(r.x >= b.x - 1e-6 && r.right() <= b.right() + 1e-6, "提示字横向超出书写框范围");
+            let base_y = preset.prompt_baseline_y_top_mm(row, 0);
+            assert!((b.y_top - base_y - preset.header_h_mm * PROMPT_BASELINE_ABOVE_BOX_FRAC).abs() < 1e-9);
+
+            let (mut yi_gap, mut de_gap) = (0.0, 0.0);
+            for ch in ['一', '的', '口', 'g', 'y', '(', ','] {
+                let gid = face.glyph_index(ch).unwrap();
+                let mut bez = outline_glyph_bez(&face, gid).unwrap();
+                let bb0 = kurbo::Shape::bounding_box(&bez);
+                bez.apply_affine(preset.prompt_glyph_affine(row, 0, (bb0.x0 + bb0.x1) * 0.5, upem));
+                let bb = kurbo::Shape::bounding_box(&bez);
+                assert!(bb.y0 >= slot_top - 1e-6, "{} 提示字 {} 顶部越出提示条: top={}", preset.id, ch, bb.y0);
+                let bottom_gap = b.y_top - bb.y1;
+                assert!(bottom_gap >= 0.95, "{} 提示字 {} 离框顶过近: {}mm", preset.id, ch, bottom_gap);
+                assert!(bb.x0 >= b.x - 1e-6 && bb.x1 <= b.right() + 1e-6, "{} 提示字 {} 横向超出书写框", preset.id, ch);
+                if ch == '一' { yi_gap = bottom_gap; }
+                if ch == '的' { de_gap = bottom_gap; }
             }
+            assert!(yi_gap > de_gap + 1.0, "一 应保持相对悬空高度而非被拽到框顶: yi={} de={}", yi_gap, de_gap);
+
+            // 共享基线验证：所有字基线上的点变换后都落在同一 base_y
+            let aff = preset.prompt_glyph_affine(row, 0, 500.0, upem);
+            let p = aff * kurbo::Point::new(500.0, 0.0);
+            assert!((p.y - base_y).abs() < 1e-9);
         }
     }
 }

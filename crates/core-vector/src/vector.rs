@@ -134,9 +134,42 @@ pub fn vectorize_photo_mask(ink_mask: &GrayImage) -> Result<VectorizedGlyph, Vec
     Ok(VectorizedGlyph { bez_path: bez, svg, advance_width: 1000, non_empty: true })
 }
 
-/// 按用户明确输入字符的 Unicode 类别给出初始目标字高 `target_h` 与底边高度 `y_bottom`（纯规则表，零 OCR）。
-fn photo_target_height_bottom(ch: char) -> (f64, f64) {
+/// 英文与标点相对参考字墨迹框的整体缩放系数：参考字 `o` 高 504 × 0.9 ≈ 454（标准 x 高），
+/// 此时大写/数字约 650、汉字 760 恰好处于同一视觉尺度，且各字符内部点/钩/下伸比例严格保留。
+const REF_TARGET_SCALE: f64 = 0.9;
+
+/// 从内置参考字（霞鹜文楷，与缺项预览同一字体）读取某字符在 1000 upm 下的目标字高与底边 `(target_h, y_bottom)`（进程内缓存）。
+fn ref_ink_target_height_bottom(ch: char) -> Option<(f64, f64)> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<char, Option<(f64, f64)>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some(v) = cache.lock().ok().and_then(|m| m.get(&ch).copied()) { return v; }
+
+    let res = ttf_parser::Face::parse(core_template::PROMPT_FONT_TTF, 0).ok().and_then(|face| {
+        let gid = face.glyph_index(ch).filter(|g| g.0 != 0)?;
+        let bez = core_template::outline_glyph_bez(&face, gid)?;
+        let bb = Shape::bounding_box(&bez);
+        if bb.height() <= 0.0 { return None; }
+        let upem_k = 1000.0 / face.units_per_em() as f64 * REF_TARGET_SCALE;
+        Some((bb.height() * upem_k, bb.min_y() * upem_k))
+    });
+    if let Ok(mut m) = cache.lock() { m.insert(ch, res); }
+    res
+}
+
+/// 标准目标 `(target_h, y_bottom)`：汉字类按统一 760 高底落基线（与缺字预览标准视觉大小一致）；
+/// 英文/数字/标点按参考字同字符墨迹高度与基线底边等比缩放（`i` 含点总高不被压成纯 x 高、括号跨基线）。
+fn standard_target_height_bottom(ch: char) -> (f64, f64) {
     // 仅用于「是否按汉字 760 字高落位」的标点排除；全角字宽仍由 is_cjk_or_fullwidth 决定
+    let is_zh_punct_for_height = matches!(ch as u32, 0x3000..=0x303F | 0xFF01..=0xFF65) || matches!(ch, '\u{2014}' | '\u{2026}' | '\u{2018}'..='\u{201D}' | '\u{00B7}');
+    if is_cjk_or_fullwidth(ch) && !is_zh_punct_for_height {
+        return (760.0, 0.0);
+    }
+    ref_ink_target_height_bottom(ch).unwrap_or((500.0, 0.0))
+}
+
+/// 按用户明确输入字符的 Unicode 类别给出拍照初始目标字高 `target_h` 与底边高度 `y_bottom`（纯规则表，零 OCR）。
+fn photo_target_height_bottom(ch: char) -> (f64, f64) {
     let is_zh_punct_for_height = matches!(ch as u32, 0x3000..=0x303F | 0xFF01..=0xFF65) || matches!(ch, '\u{2014}' | '\u{2026}' | '\u{2018}'..='\u{201D}' | '\u{00B7}');
     let cjk_ideograph_like = is_cjk_or_fullwidth(ch) && !is_zh_punct_for_height;
     if cjk_ideograph_like {
@@ -153,7 +186,6 @@ fn photo_target_height_bottom(ch: char) -> (f64, f64) {
         (680.0, 0.0)
     } else if ch.is_ascii_lowercase() {
         if matches!(ch, 'g' | 'p' | 'q' | 'y') {
-            // 整体高度 = x 字高(约470) + 下伸(约190)，底放在 -190 时顶自然落在 +470 腰线附近
             (660.0, -190.0)
         } else if ch == 'j' {
             (680.0, -190.0)
@@ -167,30 +199,33 @@ fn photo_target_height_bottom(ch: char) -> (f64, f64) {
     }
 }
 
-/// 单字拍照导入的第二步：根据【用户在界面上明确输入的字符】把中性基准轮廓摆放到合适字身位置，
-/// 返回 `(落位后的基准轮廓 placed_bez, 默认 advance_width)`。
-/// 只用字符的 Unicode 类别设定初始字高与基线（零 OCR，不识别照片内容），且作为基准轮廓落位后，
-/// 后续滑块的 scale 默认从 1.0 起步（不触及 entry.scale 的 0.2..3.0 钳制），调大小就是真实百分比。
+/// 拍照单字初始落位（规则保持不变）：按字符类别定初始目标字高与底边，等比缩放后横向居中/留半角边距。
 pub fn photo_initial_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
     let bb = neutral_bez.bounding_box();
-    let (w, h) = (bb.width(), bb.height());
-    if w <= 0.0 || h <= 0.0 {
+    if bb.width() <= 0.0 || bb.height() <= 0.0 {
         return (neutral_bez.clone(), default_advance_fallback(ch));
     }
-    let (target_h, y_bottom) = photo_target_height_bottom(ch);
-
-    // 中文省略号是一排横列小点，必须按目标宽度缩放（不能按小点高度放大成巨型墨团），放在基线上方约 110~190 位置
     if ch == '\u{2026}' {
-        let s = (860.0 / w).clamp(0.01, 50.0);
-        let cx = (bb.min_x() + bb.max_x()) / 2.0;
-        let ty = 110.0 - bb.min_y() * s;
+        let s = (860.0 / bb.width()).clamp(0.01, 50.0);
         let mut placed = neutral_bez.clone();
-        placed.apply_affine(Affine::new([s, 0.0, 0.0, s, 500.0 - cx * s, ty]));
+        placed.apply_affine(Affine::new([s, 0.0, 0.0, s, 0.0, 110.0 - bb.min_y() * s]));
+        let cx_shift = 500.0 - (Shape::bounding_box(&placed).min_x() + s * bb.width() / 2.0);
+        placed.apply_affine(Affine::translate((cx_shift, 0.0)));
         return (placed, 1000);
     }
+    let (target_h, y_bottom) = photo_target_height_bottom(ch);
+    place_uniform_outline(ch, neutral_bez, target_h, y_bottom)
+}
 
+/// 共用的等比落位：按 `target_h` 求等比倍率（全角限墨迹宽 ≤880），CJK 横向居中于 500、半角左缘 45，
+/// 底边放到 `y_bottom`；绝不按宽度改倍率，因此字形内部比例（点的位置、笔画粗细比）不变形。
+fn place_uniform_outline(ch: char, base_bez: &BezPath, target_h: f64, y_bottom: f64) -> (BezPath, u16) {
+    let bb = base_bez.bounding_box();
+    let (w, h) = (bb.width(), bb.height());
+    if w <= 0.0 || h <= 0.0 {
+        return (base_bez.clone(), default_advance_fallback(ch));
+    }
     let mut s = (target_h / h).clamp(0.01, 50.0);
-    // 全角最大宽度保护：极扁字（如长横画「一」）按高度放大时限制墨迹宽度 <=880，绝不超出 1000 字宽压邻字
     if is_cjk_or_fullwidth(ch) {
         s = s.min(880.0 / w);
     }
@@ -201,7 +236,14 @@ pub fn photo_initial_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
         (natural_advance_for_ink(ch, w * s), HALF_GLYPH_LSB - bb.min_x() * s)
     };
     let ty = y_bottom - bb.min_y() * s;
-    let mut placed = neutral_bez.clone();
+    let mut placed = base_bez.clone();
     placed.apply_affine(Affine::new([s, 0.0, 0.0, s, tx, ty]));
     (placed, adv)
+}
+
+/// 「统一标准大小」落位：汉字 760 底 0；英文/数字/标点按内置参考字同字符的墨迹高度与基线底边等比缩放
+/// （带点的 `i` 含点总高不被压成纯 x 高、`g/j` 下伸正确、句号逗号不放大成汉字），从不按宽度拉伸。
+pub fn standard_glyph_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
+    let (target_h, y_bottom) = standard_target_height_bottom(ch);
+    place_uniform_outline(ch, neutral_bez, target_h, y_bottom)
 }

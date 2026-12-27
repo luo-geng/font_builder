@@ -25,6 +25,65 @@ impl Step {
     }
 }
 
+/// 「看字导出」时间批次主键：同一来源文件（扫描 PDF 或单张照片）在同一次合并入库的 UTC 时间戳。
+/// 不只用 imported_at：同秒连导两个小 PDF 时也能按来源文件区分；不只用 sha：重印同一文件再导也能分成两批。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BatchKey {
+    pub source_sha: String,
+    pub imported_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSummary {
+    pub key: BatchKey,
+    pub label: String,
+    pub is_photo: bool,
+    pub char_count: usize,
+}
+
+fn batch_key_of(c: &core_model::Candidate) -> BatchKey {
+    BatchKey { source_sha: c.source_pdf_sha256.clone(), imported_at: c.imported_at.clone() }
+}
+
+fn candidate_in_batch(c: &core_model::Candidate, key: &BatchKey) -> bool {
+    c.source_pdf_sha256 == key.source_sha && c.imported_at == key.imported_at
+}
+
+/// 某字符的条目是否属于指定时间批次（任一候选来自该批即算成员；微调参数本就是字符级共享）。
+pub fn glyph_in_batch(entry: Option<&GlyphEntry>, key: &BatchKey) -> bool {
+    entry.is_some_and(|e| e.candidates.iter().any(|c| candidate_in_batch(c, key)))
+}
+
+/// 把 UTC RFC3339 时间戳转成本地 `MM-DD HH:MM`（解析失败时退回原始字符串前 16 位，不 panic）。
+fn local_hm_label(imported_at: &str) -> String {
+    imported_at.parse::<jiff::Timestamp>()
+        .map(|ts| ts.to_zoned(jiff::tz::TimeZone::system()).strftime("%m-%d %H:%M").to_string())
+        .unwrap_or_else(|_| imported_at.chars().take(16).collect())
+}
+
+/// 汇总所有时间批次（新批次在前），统计每批去重后的字符数；字符只归到「出现过候选」的批次集合判定用。
+pub fn collect_batches(glyphs: &BTreeMap<String, GlyphEntry>) -> Vec<BatchSummary> {
+    let mut acc: BTreeMap<BatchKey, (usize, bool)> = BTreeMap::new();
+    for entry in glyphs.values() {
+        let mut counted = HashSet::new();
+        for c in &entry.candidates {
+            let k = batch_key_of(c);
+            if !counted.insert(k.clone()) { continue; }
+            let is_photo = c.preset_id == "photo_sheet";
+            let slot = acc.entry(k).or_insert((0, false));
+            slot.0 += 1;
+            slot.1 |= is_photo;
+        }
+    }
+    let mut out: Vec<BatchSummary> = acc.into_iter().map(|(key, (count, is_photo))| {
+        let kind = if is_photo { "拍照" } else { "扫描" };
+        let label = format!("{kind} {} · {count}字", local_hm_label(&key.imported_at));
+        BatchSummary { key, label, is_photo, char_count: count }
+    }).collect();
+    out.sort_by(|a, b| b.key.imported_at.cmp(&a.key.imported_at).then_with(|| a.key.source_sha.cmp(&b.key.source_sha)));
+    out
+}
+
 /// 「看字导出」分类分级筛选：与内置字池一一对应，不含书写进度概念。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter { All, AlphaNum, Level1, Level2, Level3, Trad, Symbol }
@@ -72,6 +131,26 @@ pub fn is_image_ext(p: &Path) -> bool {
 pub fn is_cjk_ideograph(ch: char) -> bool {
     let u = ch as u32;
     (0x4E00..=0x9FFF).contains(&u) || (0x20000..=0x3FFFD).contains(&u)
+}
+
+/// 把搜索框输入解析为待查字符列表（去重保序）：支持直接输入/粘贴多个字符，或 `U+4E2D` 码点写法。
+/// 解析一次复用给整个列表过滤，不对一万字逐字重复拆 token。
+pub fn parse_search_chars(query: &str) -> Vec<char> {
+    let mut out = Vec::new();
+    let mut push = |c: char| {
+        if !c.is_control() && c != ' ' && !out.contains(&c) { out.push(c); }
+    };
+    for tok in query.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '；')) {
+        let hex = tok.strip_prefix("U+").or_else(|| tok.strip_prefix("u+"));
+        if let Some(h) = hex {
+            if let Some(v) = u32::from_str_radix(h, 16).ok().and_then(char::from_u32) {
+                push(v);
+            }
+            continue;
+        }
+        for c in tok.chars() { push(c); }
+    }
+    out
 }
 
 /// 分类筛选判定：汉字一/二/三级按简体通规字池判定，「繁体」只匹配繁体专属字（同形字归简体分级，两边不重复展示）；
@@ -260,10 +339,10 @@ mod tests {
         // 字库里有内置池外的字符（如拍照补的特殊符号）时追加在末尾且不重复
         let mut glyphs = empty;
         glyphs.insert(codepoint_key('中'), core_model::GlyphEntry {
-            active_id: String::new(), candidates: vec![], advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0,
+            active_id: String::new(), candidates: vec![], advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0, locked: false,
         });
         glyphs.insert(codepoint_key('☃'), core_model::GlyphEntry {
-            active_id: String::new(), candidates: vec![], advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0,
+            active_id: String::new(), candidates: vec![], advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0, locked: false,
         });
         let all2 = library_pool_chars(&glyphs);
         assert_eq!(all2.len(), all.len() + 1, "池内已有字不重复，池外字追加 1 个");
@@ -316,10 +395,10 @@ mod tests {
         let mut glyphs = std::collections::BTreeMap::new();
         // 「是」已经在本地字库里写过；「也」只有占位空候选不算写过
         glyphs.insert(codepoint_key('是'), core_model::GlyphEntry {
-            active_id: "c1".into(), candidates: vec![cand], advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0,
+            active_id: "c1".into(), candidates: vec![cand], advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0, locked: false,
         });
         glyphs.insert(codepoint_key('最'), core_model::GlyphEntry {
-            active_id: "c2".into(), candidates: vec![], advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0,
+            active_id: "c2".into(), candidates: vec![], advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0, locked: false,
         });
 
         let first = pick_new_chars(&pool, "的一", &glyphs, 4);
@@ -336,3 +415,66 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use core_model::{Candidate, GlyphEntry};
+
+    fn entry_with_cands(cands: &[(&str, &str, &str, &str)]) -> GlyphEntry {
+        GlyphEntry {
+            active_id: cands.first().map(|c| c.3.to_string()).unwrap_or_default(),
+            candidates: cands.iter().map(|(sha, ts, preset, id)| Candidate {
+                id: id.to_string(), svg_path: format!("glyphs/U+4E2D/{id}.svg"),
+                source_pdf_sha256: sha.to_string(), page_id: format!("PAGE-{id}"),
+                preset_id: preset.to_string(), imported_at: ts.to_string(),
+            }).collect(),
+            advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0, locked: false,
+        }
+    }
+
+    #[test]
+    fn batch_grouping_distinguishes_files_and_import_times_and_dedupes_chars() {
+        let mut glyphs = BTreeMap::new();
+        // 同一秒导入两个不同 PDF（sha 不同）必须分成两批
+        glyphs.insert("U+4E2D".into(), entry_with_cands(&[
+            ("shaA", "2026-12-27T08:00:00Z", "pen_a4", "c1"),
+            ("shaB", "2026-12-27T08:00:00Z", "pen_a4", "c2"),
+        ]));
+        // 同一来源 PDF 在不同时间重导，属于两个时间批次
+        glyphs.insert("U+56FD".into(), entry_with_cands(&[("shaA", "2026-12-27T09:00:00Z", "pen_a4", "c3")]));
+        // 拍照批次
+        glyphs.insert("U+4EBA".into(), entry_with_cands(&[("photoSha", "2026-12-27T10:00:00Z", "photo_sheet", "c4")]));
+
+        let batches = collect_batches(&glyphs);
+        assert_eq!(batches.len(), 4, "两个同秒 sha 批次 + 国重导批次 + 拍照批次共 4 个批次");
+        assert!(batches[0].is_photo && batches[0].label.contains("拍照") && batches[0].char_count == 1);
+        assert_eq!(batches[0].key.imported_at, "2026-12-27T10:00:00Z", "批次应按时间倒序排列");
+        // shaB 只在 中 的候选 c2 里：中 属于 shaB 批次，shaA 08:00 批次里中 计 1 次
+        let sha_b_key = &batches.iter().find(|b| b.key.source_sha == "shaB").unwrap().key;
+        assert!(glyph_in_batch(glyphs.get("U+4E2D"), sha_b_key));
+        assert!(!glyph_in_batch(glyphs.get("U+56FD"), sha_b_key));
+
+        // 同一字在同一批次有两个候选（异常/补写同批）也只计 1 次字符
+        let mut g2 = BTreeMap::new();
+        g2.insert("U+4E2D".into(), entry_with_cands(&[
+            ("shaX", "2026-12-27T11:00:00Z", "pen_a4", "c5"),
+            ("shaX", "2026-12-27T11:00:00Z", "pen_a4", "c6"),
+        ]));
+        assert_eq!(collect_batches(&g2)[0].char_count, 1);
+    }
+}
+
+
+#[cfg(test)]
+mod search_tests {
+    use super::parse_search_chars;
+
+    #[test]
+    fn search_parses_chars_hex_and_dedupes_in_order() {
+        assert_eq!(parse_search_chars("国中"), vec!['国', '中']);
+        assert_eq!(parse_search_chars("山 河，山 U+56FD u+4EBA"), vec!['山', '河', '国', '人']);
+        assert_eq!(parse_search_chars("   "), Vec::<char>::new());
+        assert_eq!(parse_search_chars("U+ZZZZ 中"), vec!['中'], "非法码点 token 不产出乱字，后续正常字仍保留");
+    }
+}

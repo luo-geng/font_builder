@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,12 +9,12 @@ use gpui_kit::*;
 use kurbo::BezPath;
 
 use core_model::{
-    ConflictPolicy, GlyphEntry, Project, codepoint_key,
+    ConflictPolicy, GlyphAdjustUpdate, GlyphEntry, Project, codepoint_key,
 };
 use core_template::{ascii_alnum_set, dedupe_writable, get_preset, hanzi_simp_common, Preset};
 
 use crate::logic::{
-    Filter, Step, safe_dir_name,
+    BatchKey, BatchSummary, Filter, Step, safe_dir_name,
 };
 
 pub struct PendingPage {
@@ -42,7 +42,18 @@ pub struct StudioApp {
     pub preset_id: String,
     pub policy: ConflictPolicy,
     pub filter: Filter,
-    pub selected_char: Option<char>,
+    /// 字符搜索框与当前已生效的搜索文本（非空时网格跨字库只显示搜索匹配的字）。
+    pub search_input: Entity<InputState>,
+    /// 网格滚动面板窗口内 bounds（用于测试点击字格间空白触发清空选择）。
+    pub library_grid_bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    /// 按时间批次筛选（None = 全部时间）；批次行与分类筛选正交叠加。
+    pub selected_batch: Option<BatchKey>,
+    /// 唯一选择集合：字格点击即切换勾选，全选/清空也改它；不存在「多选模式」开关。
+    pub selected_chars: BTreeSet<char>,
+    /// 「删除杂笔」点选会话（None = 未开启；切换选中字/候选时清空）。
+    pub stroke_edit: Option<crate::stroke_edit::StrokeEditSession>,
+    /// 「删除杂笔」画布最近一次 prepaint 的窗口内位置，供 on_click 换算局部坐标及测试模拟真实点击。
+    pub inspector_stroke_canvas_bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
 
     pub status: Option<(String, bool)>,
     pub busy: bool,
@@ -68,6 +79,7 @@ pub struct StudioApp {
     pub print_right_scroll: ScrollHandle,
     pub import_list_scroll: ScrollHandle,
     pub library_grid_scroll: UniformListScrollHandle,
+    pub batch_scroll: ScrollHandle,
     pub kern_pair_scroll: ScrollHandle,
 
     pub kerning: core_model::KerningData,
@@ -84,27 +96,41 @@ pub struct StudioApp {
     pub s_scale: Entity<SliderState>,
     pub s_offx: Entity<SliderState>,
     pub s_offy: Entity<SliderState>,
-    pub s_adv: Entity<SliderState>,
     pub live_adjust: Option<char>,
     /// 后台任务结束后需要同步滑块值的字符，在下次 render 拿到 Window 时执行。
     pub pending_slider_sync: Option<char>,
 
+    /// 多选批量微调滑块（松手叠加到全部选中字后复位，不复位各字原值差异）。
+    pub b_scale: Entity<SliderState>,
+    pub b_offx: Entity<SliderState>,
+    pub b_offy: Entity<SliderState>,
+    pub pending_batch_slider_reset: bool,
+
     _subscriptions: Vec<Subscription>,
 
-    thumb_cache: crate::lru::LruMap<(String, u16, i16, i16, u32), Arc<RenderImage>>,
+    pub(crate) thumb_cache: crate::lru::LruMap<(String, u16, i16, i16, u32), Arc<RenderImage>>,
     missing_thumb_cache: crate::lru::LruMap<char, Arc<RenderImage>>,
-    bez_cache: crate::lru::LruMap<String, Arc<BezPath>>,
+    pub(crate) bez_cache: crate::lru::LruMap<String, Arc<BezPath>>,
     /// 后台并发任务计数（替代先结束的任务把共享 busy 提前清 false 的竞态）
     pub bg_task_count: usize,
     pub print_schematic_cache: Option<(String, Arc<RenderImage>)>,
     pub inspector_cache: Option<(String, Arc<RenderImage>)>,
     pub typing_strip_cache: Option<((String, u32, u64, Vec<(char, u16, i16, i16, u32, Option<String>)>), Arc<RenderImage>, u32, u32)>,
-    pub lib_filter_cache: Option<(u64, Filter, Arc<Vec<char>>)>,
+    pub lib_filter_cache: Option<(u64, Filter, Option<BatchKey>, Arc<Vec<char>>, String)>,
+    pub batch_list_cache: Option<(u64, Arc<Vec<BatchSummary>>)>,
 }
 
 pub(crate) fn slider_single(v: &SliderValue) -> f32 {
     match v { SliderValue::Single(x) => *x, SliderValue::Range(a, _) => *a }
 }
+
+/// 与 `GlyphAdjustUpdate::apply_to` 完全一致的 scale 精度（千分位取整），保证预览与落盘一致。
+pub(crate) fn round_scale(v: f32) -> f32 {
+    (v.clamp(core_model::ADJUST_SCALE_MIN, core_model::ADJUST_SCALE_MAX) * 1000.0).round() / 1000.0
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BatchDeltaKind { Scale, OffsetX, OffsetY }
 
 /// 新建项目默认预填的起始字帖：英文与数字 62 字 + 通规一级字表最高频前 300 字 = 362 字。
 /// 不设多档选择（避免用户纠结），后续在「印字帖」按通用规范一/二/三级逐级参考加字。
@@ -120,27 +146,32 @@ impl StudioApp {
         let starter: String = starter_chars().into_iter().collect();
         let chars_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("粘贴或输入想写的字（自动去重，空格无需手写）").default_value(starter).rows(4));
         let phrase_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入一句话试试你的笔迹……").default_value("山河故人，来日方长。"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜字：输入字或 U+XXXX"));
         let kerning_left_input = cx.new(|cx| InputState::new(window, cx).placeholder("左字").default_value("T"));
         let kerning_right_input = cx.new(|cx| InputState::new(window, cx).placeholder("右字").default_value("o"));
 
-        let s_scale = cx.new(|_| SliderState::new().min(0.5).max(1.6).step(0.01).default_value(1.0f32));
-        let s_offx = cx.new(|_| SliderState::new().min(-200.0).max(200.0).step(5.0).default_value(0.0f32));
-        let s_offy = cx.new(|_| SliderState::new().min(-200.0).max(200.0).step(5.0).default_value(0.0f32));
-        let s_adv = cx.new(|_| SliderState::new().min(200.0).max(1500.0).step(10.0).default_value(500.0f32));
+        let s_scale = cx.new(|_| SliderState::new().min(0.05).max(5.0).step(0.01).default_value(1.0f32));
+        let s_offx = cx.new(|_| SliderState::new().min(-2000.0).max(2000.0).step(1.0).default_value(0.0f32));
+        let s_offy = cx.new(|_| SliderState::new().min(-2000.0).max(2000.0).step(1.0).default_value(0.0f32));
+        let b_scale = cx.new(|_| SliderState::new().min(0.05).max(5.0).step(0.05).default_value(1.0f32));
+        let b_offx = cx.new(|_| SliderState::new().min(-1500.0).max(1500.0).step(5.0).default_value(0.0f32));
+        let b_offy = cx.new(|_| SliderState::new().min(-1500.0).max(1500.0).step(5.0).default_value(0.0f32));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&chars_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify()));
+        // 搜索框值只有 InputState 一份真源（set_value 不一定发事件，不维护镜像字段），有输入事件只触发重绘
+        subscriptions.push(cx.subscribe(&search_input, |_this: &mut Self, _e: Entity<InputState>, _ev: &InputEvent, cx| cx.notify()));
         // 中英文名变化时刷新新建面板上的「保存位置」路径预览；其余输入框变化只触发界面重绘
         for input in [&phrase_input, &name_zh, &name_en, &kerning_left_input, &kerning_right_input] {
             subscriptions.push(cx.subscribe(input, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify()));
         }
 
-        for s in [&s_scale, &s_offx, &s_offy, &s_adv] {
+        for s in [&s_offx, &s_offy] {
             subscriptions.push(cx.subscribe(s, |this: &mut Self, _e: Entity<SliderState>, ev: &SliderEvent, cx| {
-                let Some(ch) = this.selected_char else { return };
+                let Some(ch) = this.single_selected_char() else { return };
+                if this.is_glyph_locked(ch) { return; }
                 match ev {
                     SliderEvent::Change(_) => {
-                        // 只标记哪个字在调滑块，数值统一由 SliderState 提供；不 bump glyphs_rev 以免无关列表/缓存跟着每帧失效
                         this.live_adjust = Some(ch);
                         cx.notify();
                     }
@@ -148,6 +179,29 @@ impl StudioApp {
                         this.persist_live_adjust(cx);
                     }
                 }
+            }));
+        }
+        subscriptions.push(cx.subscribe(&s_scale, |this: &mut Self, _e: Entity<SliderState>, ev: &SliderEvent, cx| {
+            let Some(ch) = this.single_selected_char() else { return };
+            if this.is_glyph_locked(ch) { return; }
+            match ev {
+                SliderEvent::Change(_) => { this.live_adjust = Some(ch); cx.notify(); }
+                SliderEvent::Release(_) => this.persist_live_adjust(cx),
+            }
+        }));
+
+        for (sl, kind) in [(&b_scale, BatchDeltaKind::Scale), (&b_offx, BatchDeltaKind::OffsetX), (&b_offy, BatchDeltaKind::OffsetY)] {
+            subscriptions.push(cx.subscribe(sl, move |this: &mut Self, e: Entity<SliderState>, ev: &SliderEvent, cx| {
+                if let SliderEvent::Release(_) = ev {
+                    let v = slider_single(&e.read(cx).value());
+                    match kind {
+                        BatchDeltaKind::Scale => this.apply_batch_scale_factor(v, cx),
+                        BatchDeltaKind::OffsetX => this.apply_batch_offset_delta(v.round() as i16, 0, cx),
+                        BatchDeltaKind::OffsetY => this.apply_batch_offset_delta(0, v.round() as i16, cx),
+                    }
+                    this.pending_batch_slider_reset = true;
+                }
+                cx.notify();
             }));
         }
 
@@ -160,7 +214,12 @@ impl StudioApp {
             preset_id: core_template::PEN_A4_ID.to_string(),
             policy: ConflictPolicy::KeepAsCandidate,
             filter: Filter::All,
-            selected_char: None,
+            search_input,
+            library_grid_bounds: gpui_kit::Bounds::default(),
+            selected_batch: None,
+            selected_chars: BTreeSet::new(),
+            stroke_edit: None,
+            inspector_stroke_canvas_bounds: gpui_kit::Bounds::default(),
             status: Some(("先做一小批字就能打出自己的笔迹，之后随时可以补字扩充。".into(), false)),
             busy: false,
             last_exported_pdf: None,
@@ -179,13 +238,16 @@ impl StudioApp {
             print_right_scroll: ScrollHandle::default(),
             import_list_scroll: ScrollHandle::default(),
             library_grid_scroll: UniformListScrollHandle::default(),
+            batch_scroll: ScrollHandle::default(),
             kern_pair_scroll: ScrollHandle::default(),
             kerning: core_model::KerningData::default(), kerning_rev: 0, show_kerning_panel: false,
             kerning_left_input, kerning_right_input,
             name_zh, name_en, chars_input, phrase_input,
-            s_scale, s_offx, s_offy, s_adv,
+            s_scale, s_offx, s_offy,
             live_adjust: None,
             pending_slider_sync: None,
+            b_scale, b_offx, b_offy,
+            pending_batch_slider_reset: false,
             _subscriptions: subscriptions,
             thumb_cache: crate::lru::LruMap::new(1500),
             missing_thumb_cache: crate::lru::LruMap::new(2000),
@@ -195,6 +257,7 @@ impl StudioApp {
             inspector_cache: None,
             typing_strip_cache: None,
             lib_filter_cache: None,
+            batch_list_cache: None,
         }
     }
 
@@ -231,7 +294,9 @@ impl StudioApp {
         self.kerning = p.load_kerning()?;
         self.project = Some(Arc::new(p));
         self.import_batches.clear();
-        self.selected_char = None;
+        self.selected_chars.clear();
+        self.stroke_edit = None;
+        self.selected_batch = None;
         self.kerning_rev += 1;
         self.show_kerning_panel = false;
         self.show_new_project_form = false;
@@ -252,7 +317,9 @@ impl StudioApp {
         if self.busy {
             return Err("后台任务正在处理中，请等当前任务完成后再打开其他项目。".into());
         }
-        let p = Project::open(dir)?;
+        let mut p = Project::open(dir)?;
+        // 老工程一次性把基线/字宽中心缩放参数等价换算为绕墨迹中心模型（保持现有视觉大小位置不变）
+        core_font::migrate_center_adjust_model(&mut p)?;
         let root_str = p.root.display().to_string();
         self.attach_project(p)?;
         self.photo_sheet = None;
@@ -316,50 +383,68 @@ impl StudioApp {
         dedupe_writable(&self.chars_input.read(cx).value())
     }
 
+    /// 只选中这一个字（右侧显示它的单字检查器）。批量勾选请用 `toggle_char_selection`。
     pub fn select_char(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_char != Some(ch) {
+        self.selected_chars.clear();
+        self.selected_chars.insert(ch);
+        self.sync_selected_slider_ui(ch, window, cx);
+    }
+
+    /// 恰好选中 1 个字时返回该字（右侧面板据此显示单字检查器，0 个或多个时显示安静提示）。
+    pub fn single_selected_char(&self) -> Option<char> {
+        if self.selected_chars.len() == 1 { self.selected_chars.iter().next().copied() } else { None }
+    }
+
+    /// 只同步右侧单字滑块显示，**不改动 `selected_chars` 选择集合**（批量调整落盘后回写滑块也用它）。
+    pub(crate) fn sync_selected_slider_ui(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
+        if self.single_selected_char() != Some(ch) {
             self.just_added_char = None;
         }
-        self.selected_char = Some(ch);
+        self.stroke_edit = None;
         self.live_adjust = None;
-        let (adv, ox, oy, sc) = self.stored_adjust_for(ch);
-        self.s_scale.update(cx, |s, cx| s.set_value(sc, window, cx));
-        self.s_offx.update(cx, |s, cx| s.set_value(ox as f32, window, cx));
-        self.s_offy.update(cx, |s, cx| s.set_value(oy as f32, window, cx));
-        self.s_adv.update(cx, |s, cx| s.set_value(adv as f32, window, cx));
+        let (_, ox0, oy0, sc0) = self.stored_adjust_for(ch);
+        self.s_scale.update(cx, |s, cx| s.set_value(sc0, window, cx));
+        self.s_offx.update(cx, |s, cx| s.set_value(ox0 as f32, window, cx));
+        self.s_offy.update(cx, |s, cx| s.set_value(oy0 as f32, window, cx));
         cx.notify();
     }
 
-    fn stored_adjust_for(&self, ch: char) -> (u16, i16, i16, f32) {
+    pub(crate) fn stored_adjust_for(&self, ch: char) -> (u16, i16, i16, f32) {
         self.glyphs.get(&codepoint_key(ch)).map(|e| (e.advance_width, e.offset_x, e.offset_y, e.scale))
             .unwrap_or_else(|| (core_model::default_advance_fallback(ch), 0, 0, 1.0))
     }
 
-    fn slider_values(&self, cx: &App) -> (u16, i16, i16, f32) {
-        let adv = slider_single(&self.s_adv.read(cx).value()).round() as u16;
-        let ox = slider_single(&self.s_offx.read(cx).value()).round() as i16;
-        let oy = slider_single(&self.s_offy.read(cx).value()).round() as i16;
-        let sc = slider_single(&self.s_scale.read(cx).value());
-        (adv, ox, oy, sc)
+    fn slider_values(&self, cx: &App) -> (i16, i16, f32) {
+        let lim = core_model::ADJUST_OFFSET_LIMIT as f32;
+        let ox = slider_single(&self.s_offx.read(cx).value()).round().clamp(-lim, lim) as i16;
+        let oy = slider_single(&self.s_offy.read(cx).value()).round().clamp(-lim, lim) as i16;
+        let sc = round_scale(slider_single(&self.s_scale.read(cx).value()));
+        (ox, oy, sc)
     }
 
     pub fn current_adjust_for(&self, ch: char, cx: &App) -> (u16, i16, i16, f32) {
-        if self.live_adjust == Some(ch) { return self.slider_values(cx); }
+        let adv = self.stored_adjust_for(ch).0;
+        if self.live_adjust == Some(ch) {
+            let (ox, oy, sc) = self.slider_values(cx);
+            return (adv, ox, oy, sc);
+        }
         self.stored_adjust_for(ch)
     }
 
     pub fn persist_live_adjust(&mut self, cx: &mut Context<Self>) {
         let Some(ch) = self.live_adjust else { return };
+        if self.is_glyph_locked(ch) { self.live_adjust = None; return; }
+        let (ox, oy, sc) = self.slider_values(cx);
+        self.commit_single_adjust(ch, ox, oy, sc, cx);
+        cx.notify();
+    }
+
+    fn commit_single_adjust(&mut self, ch: char, ox: i16, oy: i16, sc: f32, cx: &mut Context<Self>) {
+        let sc = round_scale(sc);
         if let Some(p) = &self.project {
-            let (adv, ox, oy, sc) = self.slider_values(cx);
-            // 写盘成功就同步更新内存里已加载的 entry（与 update_adjustment 内钳制公式一致），不再整表读盘重解析
-            if p.update_adjustment(ch, Some(adv), Some(ox), Some(oy), Some(sc)).unwrap_or(false) {
-                if let Some(e) = self.glyphs.get_mut(&codepoint_key(ch)) {
-                    e.advance_width = adv.clamp(50, 3000);
-                    e.offset_x = ox.clamp(-2000, 2000);
-                    e.offset_y = oy.clamp(-2000, 2000);
-                    e.scale = (sc.clamp(0.2, 3.0) * 1000.0).round() / 1000.0;
-                }
+            if p.update_adjustment(ch, None, Some(ox), Some(oy), Some(sc)).unwrap_or(false) {
+                let u = GlyphAdjustUpdate { advance: None, offset_x: Some(ox), offset_y: Some(oy), scale: Some(sc), locked: None };
+                if let Some(e) = self.glyphs.get_mut(&codepoint_key(ch)) { u.apply_to(e); }
                 self.glyphs_rev += 1;
             }
         }
@@ -367,7 +452,168 @@ impl StudioApp {
         cx.notify();
     }
 
+    /// `render` 阶段拿到 `Window` 后，把多选批量滑块复位（松手应用后执行）。
+    pub fn flush_pending_batch_slider_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_batch_slider_reset {
+            self.pending_batch_slider_reset = false;
+            self.b_scale.update(cx, |s, cx| s.set_value(1.0f32, window, cx));
+            self.b_offx.update(cx, |s, cx| s.set_value(0.0f32, window, cx));
+            self.b_offy.update(cx, |s, cx| s.set_value(0.0f32, window, cx));
+        }
+    }
+
+    /// 一键把指定字集合统一为标准大小（共享落盘规则复用 `standardize_adjustment`，单锁批量写一次）。
+    pub fn apply_standardize_to(&mut self, chars: &BTreeSet<char>, cx: &mut Context<Self>) {
+        let skipped = self.selected_locked_count_in(chars);
+        let mut updates = Vec::with_capacity(chars.len());
+        for &ch in chars {
+            if self.is_glyph_locked(ch) { continue; }
+            if let Some(base) = self.active_bez(ch) {
+                if let Some((adv, ox, oy, sc)) = core_font::standardize_adjustment(ch, &base) {
+                    updates.push((ch, GlyphAdjustUpdate { advance: Some(adv), offset_x: Some(ox), offset_y: Some(oy), scale: Some(sc), locked: None }));
+                }
+            }
+        }
+        let count = self.commit_batch_updates(&updates);
+        let skip_note = if skipped > 0 { format!("（已跳过 {skipped} 个锁定字）") } else { String::new() };
+        if count > 0 {
+            self.set_status(format!("已把 {count} 个字统一为标准大小{skip_note}。锁定字不会被改动。"), false, cx);
+        } else {
+            self.set_status(if skipped > 0 { format!("选中的 {skipped} 个字都已锁定，未做修改。想调整请先点右侧栏的「解锁选中」。") }
+                            else { "没有可调整的手写字：请先勾选已经写过字的格子。".to_string() }, skipped > 0, cx);
+        }
+        self.pending_slider_sync = self.single_selected_char().filter(|ch| chars.contains(ch));
+        cx.notify();
+    }
+
+    /// 多选批量高低/左右位移累加（字宽不动）。
+    pub fn apply_batch_offset_delta(&mut self, dx: i16, dy: i16, cx: &mut Context<Self>) {
+        if self.selected_chars.is_empty() { return; }
+        let mut updates = Vec::with_capacity(self.selected_chars.len());
+        for &ch in &self.selected_chars {
+            if self.is_glyph_locked(ch) { continue; }
+            if let Some(e) = self.glyphs.get(&codepoint_key(ch)) {
+                let ox = (e.offset_x as i32 + dx as i32).clamp(-(core_model::ADJUST_OFFSET_LIMIT), core_model::ADJUST_OFFSET_LIMIT) as i16;
+                let oy = (e.offset_y as i32 + dy as i32).clamp(-(core_model::ADJUST_OFFSET_LIMIT), core_model::ADJUST_OFFSET_LIMIT) as i16;
+                updates.push((ch, GlyphAdjustUpdate { advance: None, offset_x: Some(ox), offset_y: Some(oy), scale: None, locked: None }));
+            }
+        }
+        let count = self.commit_batch_updates(&updates);
+        if count > 0 { self.set_status(format!("已对 {count} 个选中字调整位置。"), false, cx); }
+        self.pending_slider_sync = self.single_selected_char().filter(|ch| self.selected_chars.contains(ch));
+        cx.notify();
+    }
+
+    /// 多选批量按倍率缩放：在中心模型下每个字绕自身墨迹中心缩放，`ox/oy` 位移数值不变、字宽不动。
+    pub fn apply_batch_scale_factor(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if self.selected_chars.is_empty() || !factor.is_finite() { return; }
+        let factor = factor.clamp(0.05, 5.0);
+        let mut updates = Vec::with_capacity(self.selected_chars.len());
+        for ch in self.selected_chars.clone() {
+            if self.is_glyph_locked(ch) { continue; }
+            let Some(sc0) = self.glyphs.get(&codepoint_key(ch)).map(|e| e.scale) else { continue };
+            let sc_new = round_scale(sc0 * factor);
+            updates.push((ch, GlyphAdjustUpdate { advance: None, offset_x: None, offset_y: None, scale: Some(sc_new), locked: None }));
+        }
+        let count = self.commit_batch_updates(&updates);
+        if count > 0 { self.set_status(format!("已对 {count} 个选中字按 {:.0}% 绕各自中心缩放。", factor * 100.0), false, cx); }
+        self.pending_slider_sync = self.single_selected_char().filter(|ch| self.selected_chars.contains(ch));
+        cx.notify();
+    }
+
+    fn commit_batch_updates(&mut self, updates: &[(char, GlyphAdjustUpdate)]) -> usize {
+        let Some(p) = &self.project else { return 0 };
+        match p.update_adjustments_batch(updates).map(|(n, _)| n) {
+            Ok(n) if n > 0 => {
+                for (ch, u) in updates {
+                    if let Some(e) = self.glyphs.get_mut(&codepoint_key(*ch)) { u.apply_to(e); }
+                }
+                self.glyphs_rev += 1;
+                n
+            }
+            Ok(_) => 0,
+            Err(e) => {
+                self.status = Some((format!("批量调整保存失败：{e}"), true));
+                0
+            }
+        }
+    }
+
+    pub fn is_glyph_locked(&self, ch: char) -> bool {
+        self.glyphs.get(&codepoint_key(ch)).is_some_and(|e| e.locked)
+    }
+
+    fn selected_locked_count_in(&self, set: &BTreeSet<char>) -> usize {
+        set.iter().filter(|ch| self.is_glyph_locked(**ch)).count()
+    }
+
+    /// 当前选中集合中真正可被统一/批量调整修改的字数（排除锁定与不存在条目）。
+    pub fn editable_selected_count(&self) -> usize {
+        self.selected_chars.len() - self.selected_locked_count_in(&self.selected_chars)
+    }
+
+    /// 选中的有效条目是否已全部锁定（决定工具条按钮显示「锁定选中」还是「解锁选中」）。
+    pub fn selected_all_locked(&self) -> bool {
+        let total = self.selected_chars.iter().filter(|ch| self.glyphs.contains_key(&codepoint_key(**ch))).count();
+        total > 0 && self.selected_locked_count_in(&self.selected_chars) == total
+    }
+
+    /// 锁定或解锁当前选中字（全未锁->全部锁定，全已锁->全部解锁；混合状态向「全部锁定」收敛）。
+    pub fn toggle_lock_selected(&mut self, cx: &mut Context<Self>) {
+        self.persist_live_adjust(cx);
+        let targets: Vec<char> = self.selected_chars.iter().copied()
+            .filter(|ch| self.glyphs.contains_key(&codepoint_key(*ch))).collect();
+        if targets.is_empty() || self.project.is_none() { return; }
+        let lock = !self.selected_all_locked();
+        if let Some(p) = &self.project {
+            match p.set_locked_batch(&targets, lock) {
+                Ok(n) if n > 0 => {
+                    for ch in &targets {
+                        if let Some(e) = self.glyphs.get_mut(&codepoint_key(*ch)) { e.locked = lock; }
+                    }
+                    self.glyphs_rev += 1;
+                    let msg = if lock {
+                        format!("已锁定 {n} 个字：「全选当前」和统一/批量调整都会跳过它们。想改时点选后在这里「解锁选中」。")
+                    } else {
+                        format!("已解锁 {n} 个字，可以继续参与统一调整。")
+                    };
+                    self.set_status(msg, false, cx);
+                }
+                Ok(_) => {}
+                Err(e) => self.set_status(format!("保存锁定状态失败：{e}"), true, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_char_selection(&mut self, ch: char, cx: &mut Context<Self>) {
+        if !crate::logic::char_is_done(&self.glyphs, ch) {
+            self.set_status(format!("「{ch}」还没有手迹，不参与批量调整。"), false, cx);
+            return;
+        }
+        self.persist_live_adjust(cx);
+        if !self.selected_chars.insert(ch) {
+            self.selected_chars.remove(&ch);
+        }
+        self.after_selection_change(cx);
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.persist_live_adjust(cx);
+        self.selected_chars.clear();
+        self.after_selection_change(cx);
+    }
+
+    /// 选择条状态变更收尾：单字选择时排队同步滑块；0 个或多个选中时退出单字删杂笔会话。
+    fn after_selection_change(&mut self, cx: &mut Context<Self>) {
+        self.stroke_edit = None;
+        self.pending_slider_sync = self.single_selected_char();
+        cx.notify();
+    }
+
     pub fn reset_adjust_for(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
+        self.stroke_edit = None;
+        self.live_adjust = None;
         if let Some(p) = self.project.clone() {
             let natural_adv = self.normalize_active_candidate_for_reset(ch, &p);
             if p.update_adjustment(ch, Some(natural_adv), Some(0), Some(0), Some(1.0)).unwrap_or(false) {
@@ -387,12 +633,12 @@ impl StudioApp {
     /// 并返回自然默认字宽（全角 1000；半角按墨迹宽 + 左右各 45 边距计算），
     /// 这样随后把 scale/offset 归零既不撤掉拍照逆补偿也不改变当前笔迹形状，且宽字不会被硬压成 500。
     fn normalize_active_candidate_for_reset(&mut self, ch: char, p: &Project) -> u16 {
-        let (svg_rel, cand_id, adv, ox, oy, sc) = match self.glyphs.get(&codepoint_key(ch)).and_then(|e| e.active_candidate().map(|c| (e, c))) {
-            Some((e, c)) => (c.svg_path.clone(), c.id.clone(), e.advance_width, e.offset_x, e.offset_y, e.scale),
+        let (svg_rel, cand_id, ox, oy, sc) = match self.glyphs.get(&codepoint_key(ch)).and_then(|e| e.active_candidate().map(|c| (e, c))) {
+            Some((e, c)) => (c.svg_path.clone(), c.id.clone(), e.offset_x, e.offset_y, e.scale),
             None => return core_model::default_advance_fallback(ch),
         };
         let Some(base) = self.active_bez(ch) else { return core_model::default_advance_fallback(ch) };
-        let final_bez = core_font::apply_adjustment(&base, adv, sc, ox, oy);
+        let final_bez = core_font::apply_adjustment(&base, sc, ox, oy);
         if sc != 1.0 || ox != 0 || oy != 0 {
             let svg = core_vector::write_glyph_svg(&final_bez, core_vector::SVG_BASELINE_Y);
             let _ = core_model::atomic_write(&p.root.join(&svg_rel), svg.as_bytes());
@@ -402,6 +648,7 @@ impl StudioApp {
     }
 
     pub fn switch_candidate(&mut self, ch: char, cand_id: &str, cx: &mut Context<Self>) {
+        self.stroke_edit = None;
         if let Some(p) = &self.project {
             self.live_adjust = None;
             if p.set_active_candidate(ch, cand_id).unwrap_or(false) {

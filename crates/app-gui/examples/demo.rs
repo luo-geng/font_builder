@@ -197,7 +197,7 @@ fn main() {
                 eprintln!("[demo] switching to Library");
                 view.update(acx, |s, cx| {
                     s.step = Step::Library;
-                    s.selected_char = Some('中');
+                    s.selected_chars = ['中'].into_iter().collect();
                     s.pending_slider_sync = Some('中');
                     cx.notify();
                 });

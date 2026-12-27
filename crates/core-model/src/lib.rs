@@ -13,9 +13,10 @@ pub use project::{ImportItem, MergeStats, Project, sanitize_ps_name};
 pub use storage::{atomic_write, atomic_write_json, read_json};
 pub use timefmt::now_stamp;
 pub use types::{
-    Candidate, ConflictPolicy, GlyphEntry, ProjectMeta, TemplateCell, TemplateEntry, TemplateMap,
-    HALF_GLYPH_LSB, codepoint_key, default_advance_fallback, is_cjk_or_fullwidth, natural_advance_for_ink,
-    parse_codepoint_key,
+    ADJUST_OFFSET_LIMIT, ADJUST_SCALE_MAX, ADJUST_SCALE_MIN, ADVANCE_WIDTH_MAX, ADVANCE_WIDTH_MIN,
+    Candidate, ConflictPolicy, GlyphAdjustUpdate, GlyphEntry, ProjectMeta, TemplateCell, TemplateEntry,
+    TemplateMap, HALF_GLYPH_LSB, codepoint_key, default_advance_fallback, is_cjk_or_fullwidth,
+    natural_advance_for_ink, parse_codepoint_key,
 };
 
 /// 计算字节串的 SHA-256 十六进制摘要（用于扫描 PDF 幂等去重）。

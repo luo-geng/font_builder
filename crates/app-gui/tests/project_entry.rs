@@ -113,7 +113,7 @@ fn library_shows_full_categorized_pool_not_printed_sheet_grids(cx: &mut TestAppC
 
     // 未生成过任何字帖 PDF：「全部」也应包含全套分类分级字池，而不是 0 格或已排字帖格数
     let all_len = view.read_with(cx, |this, _| {
-        this.lib_filter_cache.as_ref().map(|(_, f, list)| {
+        this.lib_filter_cache.as_ref().map(|(_, f, _, list, _)| {
             assert_eq!(*f, Filter::All);
             list.len()
         }).unwrap()
@@ -131,7 +131,7 @@ fn library_shows_full_categorized_pool_not_printed_sheet_grids(cx: &mut TestAppC
             window.render_frame(app);
         });
         view.read_with(cx, |this, _| {
-            let (_, f, list) = this.lib_filter_cache.as_ref().unwrap();
+            let (_, f, _, list, _) = this.lib_filter_cache.as_ref().unwrap();
             assert_eq!(*f, expected_f, "点击 {btn_id} 后筛选类别不符");
             if let Some(n) = expected_len {
                 assert_eq!(list.len(), n, "{btn_id} 应展示该级完整字池 {n} 字，实测 {}", list.len());
@@ -144,7 +144,7 @@ fn library_shows_full_categorized_pool_not_printed_sheet_grids(cx: &mut TestAppC
         window.click("filter-全部", app);
         window.render_frame(app);
     });
-    let before_pdf = view.read_with(cx, |this, _| this.lib_filter_cache.as_ref().unwrap().2.len());
+    let before_pdf = view.read_with(cx, |this, _| this.lib_filter_cache.as_ref().unwrap().3.len());
     let project = view.read_with(cx, |this, _| this.project.as_ref().unwrap().as_ref().clone());
     core_template::generate_template_pdf(
         &project, &core_template::get_preset("pen_a4").unwrap(),
@@ -155,7 +155,7 @@ fn library_shows_full_categorized_pool_not_printed_sheet_grids(cx: &mut TestAppC
         window.render_frame(app);
     });
     view.read_with(cx, |this, _| {
-        assert_eq!(this.lib_filter_cache.as_ref().unwrap().2.len(), before_pdf,
+        assert_eq!(this.lib_filter_cache.as_ref().unwrap().3.len(), before_pdf,
             "生成小字帖后「全部」字库数量必须保持不变，不随已印字帖格数变化");
     });
 }

@@ -144,6 +144,11 @@ fn glyph_adjustments_apply_scale_and_offsets() {
     assert!(b1.width() > b0.width(), "放大 1.1 后 bbox 宽度应增大");
     let mid_x0 = (b0.x_min + b0.x_max) as f32 / 2.0;
     let mid_x1 = (b1.x_min + b1.x_max) as f32 / 2.0;
-    let expected_mid_x = (mid_x0 - 350.0) * 1.1 + 350.0 + 40.0;
-    assert!((mid_x1 - expected_mid_x).abs() <= 1.5, "缩放+偏移后中心应为 {expected_mid_x}，实测 {mid_x1}");
+    // 中心模型：缩放绕基准墨迹中心进行，offset_x/offset_y 纯粹把中心平移对应数值（与 scale 无关）
+    let expected_mid_x = mid_x0 + 40.0;
+    assert!((mid_x1 - expected_mid_x).abs() <= 1.5, "缩放+偏移后中心应只平移 ox=40 到 {expected_mid_x}，实测 {mid_x1}");
+    let mid_y0 = (b0.y_min + b0.y_max) as f32 / 2.0;
+    let mid_y1 = (b1.y_min + b1.y_max) as f32 / 2.0;
+    assert!((mid_y1 - (mid_y0 - 30.0)).abs() <= 1.5, "中心纵向也应只平移 oy=-30");
+    assert!(((b1.width() as f32) - b0.width() as f32 * 1.1).abs() <= 2.0, "宽应按 1.1 等比放大");
 }

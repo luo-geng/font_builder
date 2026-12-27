@@ -257,3 +257,68 @@ fn concurrent_glyphs_read_modify_write_never_loses_entries_or_corrupts_json() {
         assert_eq!(e.advance_width, 400 + (i as u16) * 30 + 4, "并发 update_adjustment 后 {ch} 的字宽不能是别的线程覆盖的值");
     }
 }
+
+#[test]
+fn batch_adjustment_updates_selected_fields_atomically_and_keeps_same_batch_timestamp() {
+    use core_model::{ADJUST_SCALE_MAX, GlyphAdjustUpdate};
+    let tmp = tempfile::tempdir().unwrap();
+    let p = new_project(tmp.path());
+    let svg = "<svg><path d=\"M0 0L10 0L10 10Z\"/></svg>";
+    p.merge_glyphs(
+        vec![item('中', svg, "sha1", "P1"), item('国', svg, "sha1", "P1"), item('人', svg, "sha1", "P1")],
+        ConflictPolicy::KeepAsCandidate,
+    ).unwrap();
+    let g0 = p.load_glyphs().unwrap();
+    // 同一次 merge 的所有候选必须共享同一个 imported_at（时间批次分组的前提）
+    assert_eq!(g0["U+4E2D"].candidates[0].imported_at, g0["U+56FD"].candidates[0].imported_at);
+    assert_eq!(g0["U+4E2D"].candidates[0].imported_at, g0["U+4EBA"].candidates[0].imported_at);
+
+    let (n, skipped_locked) = p.update_adjustments_batch(&[
+        ('中', GlyphAdjustUpdate { advance: None, offset_x: Some(600), offset_y: Some(-800), scale: Some(4.5), locked: None }),
+        ('国', GlyphAdjustUpdate { advance: Some(980), offset_x: None, offset_y: None, scale: Some(99.0), locked: None }),
+        ('未', GlyphAdjustUpdate { offset_x: Some(10), ..Default::default() }),
+    ]).unwrap();
+    assert_eq!(n, 2, "不存在的字不计入更新数");
+    assert_eq!(skipped_locked, 0);
+    let g1 = p.load_glyphs().unwrap();
+    let zh = &g1[&codepoint_key('中')];
+    assert_eq!((zh.advance_width, zh.offset_x, zh.offset_y, zh.scale), (1000, 600, -800, 4.5), "未指定的 advance 保持原值，超旧范围 600/4.5 不再被旧钳制截断");
+    let guo = &g1[&codepoint_key('国')];
+    assert_eq!((guo.advance_width, guo.offset_x, guo.offset_y), (980, 0, 0));
+    assert!((guo.scale - ADJUST_SCALE_MAX).abs() < 1e-6);
+    // 单字接口与批量接口走同一规则
+    assert!(p.update_adjustment('人', None, Some(2500), None, None).unwrap());
+    assert_eq!(p.load_glyphs().unwrap()[&codepoint_key('人')].offset_x, 2500);
+}
+
+
+#[test]
+fn locked_glyph_persists_and_is_hard_protected_from_adjustments() {
+    use core_model::GlyphAdjustUpdate;
+    let tmp = tempfile::tempdir().unwrap();
+    let p = new_project(tmp.path());
+    let svg = "<svg><path d=\"M0 0L10 0L10 10Z\"/></svg>";
+    p.merge_glyphs(vec![item('中', svg, "s", "P1"), item('国', svg, "s", "P2")], ConflictPolicy::KeepAsCandidate).unwrap();
+
+    // 老 JSON 无 locked 字段反序列化为 false（serde(default) 生效）
+    assert!(!p.load_glyphs().unwrap()[&codepoint_key('中')].locked);
+    assert_eq!(p.set_locked_batch(&['中'], true).unwrap(), 1);
+    let g = p.load_glyphs().unwrap();
+    assert!(g[&codepoint_key('中')].locked && !g[&codepoint_key('国')].locked);
+
+    // 单字 update_adjustment 与批量 update_adjustments_batch 对锁定字全部失效，未锁定字照常更新
+    assert!(!p.update_adjustment('中', Some(900), Some(50), Some(60), Some(1.5)).unwrap());
+    let (changed, skipped) = p.update_adjustments_batch(&[
+        ('中', GlyphAdjustUpdate { scale: Some(2.0), offset_x: Some(999), ..Default::default() }),
+        ('国', GlyphAdjustUpdate { scale: Some(1.4), ..Default::default() }),
+    ]).unwrap();
+    assert_eq!((changed, skipped), (1, 1));
+    let g2 = p.load_glyphs().unwrap();
+    let zh = &g2[&codepoint_key('中')];
+    assert_eq!((zh.scale, zh.offset_x, zh.advance_width, zh.locked), (1.0, 0, 1000, true), "锁定字 scale/offset/advance 必须原封不动");
+    assert!((g2[&codepoint_key('国')].scale - 1.4).abs() < 1e-6);
+
+    // 显式解锁后可恢复调整
+    assert_eq!(p.set_locked_batch(&['中'], false).unwrap(), 1);
+    assert!(p.update_adjustment('中', None, Some(50), None, None).unwrap());
+}

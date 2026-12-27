@@ -116,15 +116,47 @@ fn render_hand_glyph_inner(
     } else {
         RgbaImage::from_pixel(size, size, Rgba([255, 255, 255, 255]))
     };
-    let (k, tx, ty) = guide_metrics(size);
     if with_guides {
         draw_base_guides(&mut buf, size);
     }
 
-    let adjusted = apply_adjustment(bez, adv_width, scale, ox, oy);
-    let aff = Affine::new([k, 0.0, 0.0, -k, tx, ty]);
+    let adjusted = apply_adjustment(bez, scale, ox, oy);
+    let aff = display_affine(size, adv_width);
     let mask = render_bez_mask(&adjusted, aff, size, size);
     blit_mask(&mut buf, &mask, 0, 0, [0x1E, 0x2A, 0x32], 1.0);
+    buf
+}
+
+/// 方格画布显示变换（基准/调整后 em 坐标 → 画布像素）：横向把字宽区间中点 `adv/2` 放在画布中央。
+/// 半角英文矢量化后墨迹在自身原点右侧 [45, adv-45]，若固定以 x=500 居中会把英文画到格子左半边。
+/// 仅用于方格内预览；TTF 编译与打字条仍按 origin=0 + advance 排版。
+fn display_affine(size: u32, adv_width: u16) -> Affine {
+    let (k, _, ty) = guide_metrics(size);
+    let tx = size as f64 / 2.0 - (adv_width as f64 / 2.0) * k;
+    Affine::new([k, 0.0, 0.0, -k, tx, ty])
+}
+
+/// 把检查器画布上的局部像素坐标 `(px, py)` 逆变换回「基准 SVG（未微调）」的 em 坐标，
+/// 与画布渲染矩阵严格互逆，保证点选笔迹位置与眼睛看到的位置一致。
+pub fn canvas_px_to_base_point(base_bez: &BezPath, adv_width: u16, scale: f32, ox: i16, oy: i16, size: u32, px: f64, py: f64) -> kurbo::Point {
+    let total = display_affine(size, adv_width) * core_font::adjustment_matrix(base_bez, scale, ox, oy);
+    total.inverse() * kurbo::Point::new(px, py)
+}
+
+/// 「删除杂笔」模式画布：在普通检查器稿纸之上，把选中的笔画块用朱砂红半透明叠加标出。
+pub fn render_stroke_edit_paper(
+    base_bez: &BezPath, adv_width: u16, scale: f32, ox: i16, oy: i16,
+    selected_groups: &std::collections::BTreeSet<usize>, size: u32,
+) -> RgbaImage {
+    let mut buf = render_inspector_paper(base_bez, adv_width, scale, ox, oy, size);
+    if selected_groups.is_empty() { return buf; }
+    let groups = core_vector::stroke_groups(base_bez);
+    let aff = display_affine(size, adv_width) * core_font::adjustment_matrix(base_bez, scale, ox, oy);
+    for &idx in selected_groups {
+        let Some(g) = groups.get(idx) else { continue };
+        let mask = render_bez_mask(&g.to_bez(), aff, size, size);
+        blit_mask(&mut buf, &mask, 0, 0, [0xB4, 0x38, 0x2C], 0.85);
+    }
     buf
 }
 
@@ -311,7 +343,7 @@ pub fn render_typing_strip(
             let kern = pair_kern_delta(kerning, prev_glyph, cur_glyph) as f64;
             x_cursor += kern * scale_k;
             if let Some(bez) = bez_opt {
-                let user = core_font::apply_adjustment(bez, *adv, *sc, *ox, *oy);
+                let user = core_font::apply_adjustment(bez, *sc, *ox, *oy);
                 // 直接在局部方形小块光栅化再贴图，更快且无跨字叠影
                 // 局部掩码宽高分离：基线下方留足 260 单位下伸空间（覆盖 g/y/p/q/j 下伸圈与逗号尾巴），不再在基线下 12 单位处切断
                 let pw = (1000.0 * scale_k).ceil() as u32 + 16;

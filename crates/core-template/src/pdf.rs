@@ -12,7 +12,8 @@ use crate::charset::{dedupe_writable, paginate_chars};
 use crate::ids::{encode_qr_payload, next_page_id};
 use crate::preset::{
     A4_H_MM, A4_W_MM, BOX_BORDER_MM, GUIDE_BASELINE_DASH_MM, GUIDE_BASELINE_GAP_MM, GUIDE_BASELINE_RGB,
-    GUIDE_DASH_MM, GUIDE_GAP_MM, GUIDE_RGB, GUIDE_WIDTH_MM, MmRect, Preset,
+    GUIDE_DASH_MM, GUIDE_GAP_MM, GUIDE_RGB, GUIDE_WIDTH_MM, MmRect, PAGE_TIP_EM_MM, PAGE_TIP_LINE1,
+    PAGE_TIP_LINE1_Y_MM, PAGE_TIP_LINE2, PAGE_TIP_LINE2_Y_MM, Preset,
 };
 use crate::prompt_font::{PromptFontData, load_prompt_font_data};
 
@@ -54,18 +55,18 @@ fn push_show_text(ops: &mut Vec<Op>, font: PdfFontHandle, size_pt: f32, x_pt: Pt
     ops.push(Op::EndTextSection);
 }
 
-/// 把字形轮廓转成 PDF Polygon 的多条闭合环（PDF 坐标 Y 向上：基线 y=0，向上为正）。
+/// 把已变换到「纸面毫米坐标（左上原点、Y 向下）」的字形轮廓转成 PDF Polygon 的闭合环（PDF Y 向上）。
 /// 二次贝塞尔按精确升阶公式转为三次曲线；外框与内孔放同一 Polygon 用 NonZero 一次填充，保证字腔镂空。
-fn glyph_to_polygon(path: &kurbo::BezPath, scale_pt: f64) -> Polygon {
+fn glyph_to_polygon(path_mm: &kurbo::BezPath) -> Polygon {
     use kurbo::PathEl;
-    let map = |p: kurbo::Point| (p.x * scale_pt, p.y * scale_pt);
+    let map = |p: kurbo::Point| (mm_to_pt_f(p.x), mm_to_pt_f(A4_H_MM - p.y));
     let lp = |xy: (f64, f64), bez: bool| LinePoint { p: Point { x: Pt(xy.0 as f32), y: Pt(xy.1 as f32) }, bezier: bez };
 
     let mut rings: Vec<PolygonRing> = Vec::new();
     let mut cur_ring: Vec<LinePoint> = Vec::new();
     let mut cur_xy = (0.0f64, 0.0f64);
 
-    for el in path.elements() {
+    for el in path_mm.elements() {
         match *el {
             PathEl::MoveTo(p) => {
                 if cur_ring.len() >= 3 { rings.push(PolygonRing { points: std::mem::take(&mut cur_ring) }); } else { cur_ring.clear(); }
@@ -132,46 +133,37 @@ fn push_qr_ops(ops: &mut Vec<Op>, qr: &QrCode, rect: &MmRect) {
     }
 }
 
-fn glyph_poly_for_face(face: &ttf_parser::Face, ch: char, em_mm: f64) -> Option<(Polygon, f64, f64)> {
+/// 取提示字原始轮廓（字体单位、基线 y=0）、墨迹水平中心与 upem，放置变换在逐格绘制时统一套用。
+fn prompt_bez_for_face(face: &ttf_parser::Face, ch: char) -> Option<PromptGlyph> {
     let gid = face.glyph_index(ch)?;
     if gid.0 == 0 { return None; }
     let path = crate::prompt_font::outline_glyph_bez(face, gid)?;
-    let scale_pt = (em_mm * 72.0 / 25.4) / face.units_per_em() as f64;
-    let p = glyph_to_polygon(&path, scale_pt);
-    if p.rings.is_empty() { return None; }
-    let mut min_y = f32::INFINITY;
-    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-    for r in &p.rings {
-        for lp in &r.points {
-            min_y = min_y.min(lp.p.y.0);
-            min_x = min_x.min(lp.p.x.0);
-            max_x = max_x.max(lp.p.x.0);
-        }
-    }
-    let cx_local = ((min_x + max_x) as f64) / 2.0;
-    Some((p, min_y as f64, cx_local))
+    if path.is_empty() { return None; }
+    let bb = kurbo::Shape::bounding_box(&path);
+    if bb.width() <= 0.0 { return None; }
+    Some((path, (bb.x0 + bb.x1) / 2.0, face.units_per_em() as f64))
 }
 
 /// 纯内存生成多页字帖 PDF（提示字为矢量轮廓，页脚编号为标准 Helvetica，不嵌任何外部字体）。
 /// `prompt_font` 为可选本地提示字体；缺某个字形时逐字回退到内置霞鹜文楷。
-type PromptPoly = (Polygon, f64, f64);
+/// 缓存项：(轮廓 BezPath, 墨迹中心 x 字体单位, upem)
+type PromptGlyph = (kurbo::BezPath, f64, f64);
 
-/// 预收集所有页要印的提示字多边形（按字缓存，跨格跨页复用；本地提示字体缺字回退霞鹜文楷）。
+/// 预收集所有页要印的提示字轮廓（按字缓存，跨格跨页复用；本地提示字体缺字回退霞鹜文楷）。
 fn cache_prompt_polygons(
-    preset: &Preset,
     pages: &[(String, TemplateEntry)],
     custom_face: Option<&ttf_parser::Face<'_>>,
     default_face: &ttf_parser::Face<'_>,
-) -> HashMap<char, Option<PromptPoly>> {
-    let mut cache: HashMap<char, Option<PromptPoly>> = HashMap::new();
+) -> HashMap<char, Option<PromptGlyph>> {
+    let mut cache: HashMap<char, Option<PromptGlyph>> = HashMap::new();
     for (_, entry) in pages {
         for c in &entry.cells {
             if let Some(ch) = c.ch() {
                 if !cache.contains_key(&ch) {
-                    let poly = custom_face
-                        .and_then(|f| glyph_poly_for_face(f, ch, preset.prompt_em_mm))
-                        .or_else(|| glyph_poly_for_face(default_face, ch, preset.prompt_em_mm));
-                    cache.insert(ch, poly);
+                    let glyph = custom_face
+                        .and_then(|f| prompt_bez_for_face(f, ch))
+                        .or_else(|| prompt_bez_for_face(default_face, ch));
+                    cache.insert(ch, glyph);
                 }
             }
         }
@@ -203,7 +195,74 @@ fn push_dashed_line(ops: &mut Vec<Op>, x1: f64, y1: f64, x2: f64, y2: f64, dash_
     }
 }
 
-/// 生成单页 PDF 的全部绘图指令：定位黑块 -> 浅灰虚线参考线与框 -> 矢量提示字 -> 页脚 QR 与人眼可读编号。
+/// 页眉书写帮助单字：已提取的轮廓（字体单位）、水平 advance 与该字体 upem。
+struct TipGlyph {
+    bez: kurbo::BezPath,
+    adv: f64,
+    upem: f64,
+}
+
+fn tip_glyph_cached(
+    cache: &mut HashMap<char, TipGlyph>,
+    custom_face: Option<&ttf_parser::Face<'_>>,
+    default_face: &ttf_parser::Face<'_>,
+    ch: char,
+) -> TipGlyph {
+    if let Some(g) = cache.get(&ch) {
+        return TipGlyph { bez: g.bez.clone(), adv: g.adv, upem: g.upem };
+    }
+    let picked = [custom_face, Some(default_face)].into_iter().flatten().find_map(|face| {
+        let gid = face.glyph_index(ch).filter(|g| g.0 != 0)?;
+        let adv = face.glyph_hor_advance(gid)? as f64;
+        let bez = crate::prompt_font::outline_glyph_bez(face, gid).unwrap_or_default();
+        Some((bez, adv, face.units_per_em() as f64))
+    });
+    let (bez, adv, upem) = picked.unwrap_or_else(|| (kurbo::BezPath::new(), 500.0, 1000.0));
+    let cloned = TipGlyph { bez: bez.clone(), adv, upem };
+    cache.insert(ch, TipGlyph { bez: cloned.bez.clone(), adv, upem });
+    cloned
+}
+
+/// 排版一行页眉提示：按各字 advance 等比排布、整体居中于纸面中线，返回每字 `(纸面毫米包围盒, 已落位轮廓)`。
+/// 字体基线 y=0 直接放在 `baseline_y_top_mm`（Y 向下取负号），字腔 NonZero 反向环绕保持不变。
+fn layout_page_tip_line(
+    cache: &mut HashMap<char, TipGlyph>,
+    custom_face: Option<&ttf_parser::Face<'_>>,
+    default_face: &ttf_parser::Face<'_>,
+    text: &str,
+    baseline_y_top_mm: f64,
+) -> Vec<(MmRect, kurbo::BezPath)> {
+    let glyphs: Vec<TipGlyph> = text.chars().map(|ch| tip_glyph_cached(cache, custom_face, default_face, ch)).collect();
+    let widths: Vec<f64> = glyphs.iter().map(|g| g.adv * (PAGE_TIP_EM_MM / g.upem)).collect();
+    let total_w: f64 = widths.iter().sum();
+    let mut pen_x = (A4_W_MM - total_w) / 2.0;
+    let mut out = Vec::with_capacity(glyphs.len());
+    for (g, w) in glyphs.iter().zip(widths) {
+        let k = PAGE_TIP_EM_MM / g.upem;
+        let mut placed = g.bez.clone();
+        placed.apply_affine(kurbo::Affine::new([k, 0.0, 0.0, -k, pen_x, baseline_y_top_mm]));
+        let bb = kurbo::Shape::bounding_box(&placed);
+        if !placed.is_empty() {
+            out.push((MmRect { x: bb.x0, y_top: bb.y0, w: bb.width(), h: bb.height() }, placed));
+        }
+        pen_x += w;
+    }
+    out
+}
+
+fn build_page_tip_polygons(
+    custom_face: Option<&ttf_parser::Face<'_>>,
+    default_face: &ttf_parser::Face<'_>,
+) -> Vec<printpdf::Polygon> {
+    let mut cache = HashMap::new();
+    layout_page_tip_line(&mut cache, custom_face, default_face, PAGE_TIP_LINE1, PAGE_TIP_LINE1_Y_MM)
+        .into_iter()
+        .chain(layout_page_tip_line(&mut cache, custom_face, default_face, PAGE_TIP_LINE2, PAGE_TIP_LINE2_Y_MM))
+        .map(|(_, bez)| glyph_to_polygon(&bez))
+        .collect()
+}
+
+/// 生成单页 PDF 的全部绘图指令：定位黑块 -> 页眉书写提示 -> 浅灰虚线参考线与框 -> 矢量提示字 -> 页脚 QR 与人眼可读编号。
 fn build_sheet_page_ops(
     preset: &Preset,
     entry: &TemplateEntry,
@@ -211,7 +270,8 @@ fn build_sheet_page_ops(
     proj8: &str,
     page_num: usize,
     total_pages: usize,
-    glyph_cache: &HashMap<char, Option<PromptPoly>>,
+    glyph_cache: &HashMap<char, Option<PromptGlyph>>,
+    tip_polygons: &[printpdf::Polygon],
 ) -> Result<Vec<Op>, String> {
     let mut ops: Vec<Op> = Vec::new();
 
@@ -219,6 +279,12 @@ fn build_sheet_page_ops(
     ops.push(Op::SetFillColor { col: rgb_color((0.0, 0.0, 0.0)) });
     for mr in preset.marker_rects_mm() {
         ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&mr, PaintMode::Fill) });
+    }
+
+    // 页眉书写帮助：矢量轮廓（不嵌字体），位于两上定位块之间、首行提示字上方空白带
+    ops.push(Op::SetFillColor { col: rgb_color((0.22, 0.25, 0.24)) });
+    for poly in tip_polygons {
+        ops.push(Op::DrawPolygon { polygon: poly.clone() });
     }
 
     // 书写框：浅灰虚线副参考线 + 稍深落笔基线 + 黑框（分三组批画，颜色只切三次）
@@ -246,26 +312,14 @@ fn build_sheet_page_ops(
         ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&b, PaintMode::Stroke) });
     }
 
-    // 提示字：矢量填充轮廓（深墨色，水平按 advance 居中在书写框上方，阅读器零依赖）
+    // 提示字：矢量填充轮廓，固定缩放 + 共享基线锚定（与界面示意图同一几何）
     ops.push(Op::SetFillColor { col: rgb_color((0.14, 0.16, 0.18)) });
     for c in &entry.cells {
         let Some(ch) = c.ch() else { continue };
-        let Some(Some((poly, min_y_local, cx_local))) = glyph_cache.get(&ch) else { continue };
-        let b = preset.box_rect_mm(c.row, c.col);
-        // 公共公式：墨迹下缘距框顶固定 1.2mm，横向居中于书写框中心
-        let r_mm = preset.prompt_rect_mm(c.row, c.col, 0.0, 0.0, 1000.0);
-        let target_bottom_pt = mm_to_pt_f(A4_H_MM - r_mm.bottom()) as f32;
-        let offset_x = mm_to_pt_f(b.cx()) as f32 - *cx_local as f32;
-        let offset_y = target_bottom_pt - *min_y_local as f32;
-
-        let mut placed = poly.clone();
-        for ring in &mut placed.rings {
-            for p in &mut ring.points {
-                p.p.x = Pt(p.p.x.0 + offset_x);
-                p.p.y = Pt(p.p.y.0 + offset_y);
-            }
-        }
-        ops.push(Op::DrawPolygon { polygon: placed });
+        let Some(Some((bez, ink_cx, upem))) = glyph_cache.get(&ch) else { continue };
+        let mut placed = bez.clone();
+        placed.apply_affine(preset.prompt_glyph_affine(c.row, c.col, *ink_cx, *upem));
+        ops.push(Op::DrawPolygon { polygon: glyph_to_polygon(&placed) });
     }
 
     // 页脚 QR 与人眼可读编号
@@ -302,13 +356,14 @@ pub fn build_template_pdf_bytes(
 
     let default_face = ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).map_err(|e| format!("提示字体解析失败: {e:?}"))?;
     let custom_face = prompt_font.and_then(|d| ttf_parser::Face::parse(&d.bytes, d.index).ok());
-    let glyph_cache = cache_prompt_polygons(preset, pages, custom_face.as_ref(), &default_face);
+    let glyph_cache = cache_prompt_polygons(pages, custom_face.as_ref(), &default_face);
+    let tip_polygons = build_page_tip_polygons(custom_face.as_ref(), &default_face);
 
     let mut doc = PdfDocument::new("Handwritten Font Template");
     let total_pages = pages.len();
     let mut pdf_pages = Vec::with_capacity(pages.len());
     for (idx, (page_id, entry)) in pages.iter().enumerate() {
-        let ops = build_sheet_page_ops(preset, entry, page_id, &proj8, idx + 1, total_pages, &glyph_cache)?;
+        let ops = build_sheet_page_ops(preset, entry, page_id, &proj8, idx + 1, total_pages, &glyph_cache, &tip_polygons)?;
         pdf_pages.push(PdfPage::new(Mm(A4_W_MM as f32), Mm(A4_H_MM as f32), ops));
     }
 
@@ -398,5 +453,37 @@ mod tests {
         let data = PromptFontData { bytes: PROMPT_FONT_TTF.to_vec(), index: 0 };
         let b2 = build_template_pdf_bytes(&crate::preset::PEN_A4, &[(batch.page_ids[0].clone(), project.load_template_map().unwrap()[&batch.page_ids[0]].clone())], Some(&data)).unwrap();
         assert!(!String::from_utf8_lossy(&b2).contains("/FontFile"));
+    }
+
+    #[test]
+    fn page_tip_lines_fit_between_markers_and_prompt_strip() {
+        use crate::preset::all_presets;
+        use kurbo::Shape;
+        let default_face = ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).unwrap();
+        let mut cache = HashMap::new();
+        let mut line_rects = Vec::new();
+        line_rects.extend(layout_page_tip_line(&mut cache, None, &default_face, PAGE_TIP_LINE1, PAGE_TIP_LINE1_Y_MM).into_iter().map(|(r, _)| r));
+        line_rects.extend(layout_page_tip_line(&mut cache, None, &default_face, PAGE_TIP_LINE2, PAGE_TIP_LINE2_Y_MM).into_iter().map(|(r, _)| r));
+        assert!(line_rects.len() >= PAGE_TIP_LINE1.chars().count() - 1, "页眉提示字应大多数字形成功落位");
+
+        for p in all_presets() {
+            // 首行提示字墨迹最高点（跨典型高字）
+            let mut first_prompt_top = f64::INFINITY;
+            for ch in ['中', '国', '的', '一', 'A', 'g', '，'] {
+                let gid = default_face.glyph_index(ch).unwrap();
+                let mut bez = crate::prompt_font::outline_glyph_bez(&default_face, gid).unwrap();
+                let bb0 = Shape::bounding_box(&bez);
+                bez.apply_affine(p.prompt_glyph_affine(0, 0, (bb0.x0 + bb0.x1) * 0.5, default_face.units_per_em() as f64));
+                first_prompt_top = first_prompt_top.min(Shape::bounding_box(&bez).y0);
+            }
+            for r in &line_rects {
+                assert!(r.y_top >= 10.5 && r.bottom() <= first_prompt_top - 2.5,
+                    "{} 页眉提示纵向越界或过近首行提示字：y_top={} bottom={} prompt_top={}", p.id, r.y_top, r.bottom(), first_prompt_top);
+                assert!(r.x >= 22.0 && r.right() <= 188.0, "{} 页眉提示横向越界：{}..{}", p.id, r.x, r.right());
+                for m in p.marker_rects_mm() {
+                    assert!(r.clearance_mm(&m) > 3.0, "{} 页眉提示离定位块太近", p.id);
+                }
+            }
+        }
     }
 }

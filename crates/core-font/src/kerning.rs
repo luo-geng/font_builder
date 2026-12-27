@@ -159,7 +159,7 @@ fn prepare_shape(g: &GlyphInput) -> Option<PreparedShape> {
     if !is_kern_candidate_char(g.ch) { return None; }
     let bez = g.outline.as_ref().filter(|b| !b.elements().is_empty())?;
     let adv = crate::compile::u16_advance(g.advance_width);
-    let adjusted = apply_adjustment(bez, adv, g.scale, g.offset_x, g.offset_y);
+    let adjusted = apply_adjustment(bez, g.scale, g.offset_x, g.offset_y);
     let rings = flatten_to_rings(&adjusted);
     let bb = adjusted.bounding_box();
     if rings.is_empty() || bb.height() <= 1.0 { return None; }

@@ -14,10 +14,11 @@ pub mod prompt_font_ui;
 pub mod render_img;
 pub mod schematic;
 pub mod studio;
+mod stroke_edit;
 pub mod theme;
 mod ui_parts;
 
-pub use logic::{Filter, Step};
+pub use logic::{BatchKey, BatchSummary, Filter, Step};
 pub use studio::{StudioApp, starter_chars};
 
 gpui_kit::actions!(app_gui, [QuitApp]);
@@ -232,7 +233,7 @@ impl StudioApp {
             div().flex().flex_col().gap_3()
                     .child(page_title("打印和扫描小贴士"))
                     .child(body_text("1. 打印时用 A4 纸，100% 缩放或「适应页面」都可以，但不要裁掉页面四角的黑色小方块。黑白打印机用普通「灰度/黑白」模式即可，不要开「纯黑白文本二值化/线条增强」模式。"))
-                    .child(body_text("2. 格子里的浅灰虚线是辅助参考线，靠下那条横虚线是落笔基线（字底落在它附近，大小和高低都会照纸面保留），扫描后会自动消失。"))
+                    .child(body_text("2. 字帖最上方印了写法提示。格子里靠下、稍深的横虚线是落笔基线（字底落在它附近），更浅的十字虚线只帮定位，扫描后都会自动消失。"))
                     .child(body_text("3. 推荐 300–600 DPI 彩色或 8-bit 灰度扫描。不要用 1-bit 黑白二值模式扫描，会把辅助线打成脏线。"))
                     .child(body_text("4. 想多写几次挑最好看的一笔？直接导入多张，默认会把新写法留作「第 2 次」，在单字检查器里一键切换。"))
                     .child(body_text("5. 临时只补一个字？在「收手迹」点「拍照补一个字」或直接拖入照片。别用红笔/橙笔写（红通道会把红色滤掉）；iPhone HEIC 照片先截图再粘贴。"))
@@ -248,8 +249,9 @@ impl Render for StudioApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 后台任务完成后需要 Window 才能同步滑块值/创建输入框的操作在这里执行
         if let Some(ch) = self.pending_slider_sync.take() {
-            self.select_char(ch, window, cx);
+            self.sync_selected_slider_ui(ch, window, cx);
         }
+        self.flush_pending_batch_slider_reset(window, cx);
         self.flush_pending_photo_open(window, cx);
 
         let top_bar = self.render_top_bar(cx);

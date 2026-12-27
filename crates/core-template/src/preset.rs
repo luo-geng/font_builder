@@ -75,6 +75,16 @@ pub const BOX_BORDER_MM: f64 = 0.35;
 
 /// 基础线距方格顶边的比例（用户坐在格子里的基线位置）。
 pub const BASELINE_FRAC_IN_BOX: f64 = 0.76;
+/// 提示字共享基线在框顶上方的高度占提示条高度 `header_h_mm` 的比例（0.30 时硬笔为 1.8mm）。
+pub const PROMPT_BASELINE_ABOVE_BOX_FRAC: f64 = 0.30;
+
+/// 页眉书写帮助文字：画在四角定位块之间、首行提示字上方（全部用字体矢量轮廓画，不嵌字体）。
+/// 位置几何经 `pdf.rs` 单测断言：距定位块净距 >3mm，距首行提示字净距 >2.5mm，不侵入格内与提示条。
+pub const PAGE_TIP_EM_MM: f64 = 3.0;
+pub const PAGE_TIP_LINE1_Y_MM: f64 = 14.6;
+pub const PAGE_TIP_LINE2_Y_MM: f64 = 20.0;
+pub const PAGE_TIP_LINE1: &str = "写法：字底对齐框内偏下稍深的横虚线（落笔基线），字写在格子中间，大小按自然手感。";
+pub const PAGE_TIP_LINE2: &str = "格内虚线扫描后都会自动消失；请用黑笔或蓝黑笔，勿用红笔，扫描选彩色或灰度。";
 
 /// 预设 ID 字符串常量（`Preset::id` 与 JSON `preset_id` 字段值共用同一来源）。
 pub const PEN_A4_ID: &str = "pen_a4";
@@ -127,15 +137,20 @@ impl Preset {
         }
     }
 
-    /// 提示字目标放置区域（毫米，左上和尺寸）：固定 prompt_em_mm 缩放，墨迹下缘距方框顶线固定 1.2mm。
-    /// PDF 矢量绘制与界面局部示意图必须共用此函数，禁止另写按单字外框缩放的逻辑。
-    pub fn prompt_rect_mm(&self, row: u16, col: u16, ink_w_units: f64, ink_h_units: f64, upem: f64) -> MmRect {
+    /// 提示字共享基线（距纸面顶部的毫米数）：位于书写框顶上方 `header_h_mm * PROMPT_BASELINE_ABOVE_BOX_FRAC` 处。
+    pub fn prompt_baseline_y_top_mm(&self, row: u16, col: u16) -> f64 {
+        self.box_rect_mm(row, col).y_top - self.header_h_mm * PROMPT_BASELINE_ABOVE_BOX_FRAC
+    }
+
+    /// 提示字放置仿射：字体单位（Y 向上、基线 y=0）→ 纸面毫米坐标（距左上角、Y 向下）。
+    /// 固定 prompt_em_mm 等比缩放 + 所有提示字共享同一条基线（保留「一」悬空、下伸字母下沉等相对高低），
+    /// 横向按墨迹中心 `ink_cx_units` 对齐书写框中心。PDF 与界面示意图必须共用此函数。
+    pub fn prompt_glyph_affine(&self, row: u16, col: u16, ink_cx_units: f64, upem: f64) -> kurbo::Affine {
+        let k = self.prompt_em_mm / upem;
         let b = self.box_rect_mm(row, col);
-        let mm_per_unit = self.prompt_em_mm / upem;
-        let w_mm = ink_w_units * mm_per_unit;
-        let h_mm = ink_h_units * mm_per_unit;
-        let bottom_y_top = b.y_top - 1.2;
-        MmRect { x: b.cx() - w_mm / 2.0, y_top: bottom_y_top - h_mm, w: w_mm, h: h_mm }
+        let tx = b.cx() - ink_cx_units * k;
+        let ty = self.prompt_baseline_y_top_mm(row, col);
+        kurbo::Affine::new([k, 0.0, 0.0, -k, tx, ty])
     }
 
     /// 避黑边框的方形内切框（切格与字身映射的实际工作区域）。

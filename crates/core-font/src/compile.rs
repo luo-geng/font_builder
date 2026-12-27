@@ -152,10 +152,10 @@ impl GlyphStats {
 }
 
 /// 单个输入字形的二次曲线化与 glyf 字形构造，返回 (字形, 点数, 轮廓数)。
-fn build_glyph_outline(g: &GlyphInput, adv: u16) -> Result<(Glyph, usize, usize), FontError> {
+fn build_glyph_outline(g: &GlyphInput) -> Result<(Glyph, usize, usize), FontError> {
     let Some(bez) = &g.outline else { return Ok((Glyph::Empty, 0, 0)) };
     if bez.elements().is_empty() { return Ok((Glyph::Empty, 0, 0)); }
-    let adjusted = apply_adjustment(bez, adv, g.scale, g.offset_x, g.offset_y);
+    let adjusted = apply_adjustment(bez, g.scale, g.offset_x, g.offset_y);
     let qbez = to_quadratic_bezpath(&adjusted, 0.5);
     if qbez.elements().is_empty() { return Ok((Glyph::Empty, 0, 0)); }
     let mut sg = SimpleGlyph::from_bezpath(&qbez).map_err(|e| FontError::Outline(format!("U+{:X}: {e:?}", g.ch as u32)))?;
@@ -201,7 +201,7 @@ fn build_glyf_stage(metrics: &FontMetricsInput, glyphs: Vec<GlyphInput>) -> Resu
     for (idx, (_, g)) in sorted.into_iter().enumerate() {
         let gid_val = (idx + 1) as u32;
         let adv = u16_advance(g.advance_width);
-        let (glyph, n_points, n_contours) = build_glyph_outline(&g, adv)?;
+        let (glyph, n_points, n_contours) = build_glyph_outline(&g)?;
         let lsb = stats.record(&glyph, n_points, n_contours, adv)?;
 
         metrics_h.push(LongMetric::new(adv, lsb));

@@ -32,6 +32,9 @@ pub struct ProjectMeta {
     /// 提示字在界面里显示的名称（如「霞鹜文楷」「PingFang SC」或所选文件名）。
     #[serde(default)]
     pub prompt_font_label: Option<String>,
+    /// 微调是否使用「绕墨迹中心缩放」模型（老项目默认 false，首次打开由 core-font 做一次性等价换算后置 true）。
+    #[serde(default)]
+    pub adjust_center_model: bool,
 }
 
 impl ProjectMeta {
@@ -87,6 +90,9 @@ pub struct GlyphEntry {
     pub offset_x: i16,
     pub offset_y: i16,
     pub scale: f32,
+    /// 已确认锁定：批量/统一大小/滑块微调一律跳过它（老工程 JSON 无此字段默认 false）。
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl GlyphEntry {
@@ -123,6 +129,45 @@ pub enum ConflictPolicy {
 
 /// 半角字左右标准边距（font units，1000 upm）。
 pub const HALF_GLYPH_LSB: f64 = 45.0;
+
+/// 缩放与位移的共享范围（模型落盘、TTF 编译仿射与界面滑块统一引用，避免三处钳制不一致）。
+/// 只保留防 0/负缩放与 i16 存储溢出的底线，不限制用户把偏位字拉回中心。
+pub const ADJUST_SCALE_MIN: f32 = 0.02;
+pub const ADJUST_SCALE_MAX: f32 = 20.0;
+pub const ADJUST_OFFSET_LIMIT: i32 = 32_000;
+pub const ADVANCE_WIDTH_MIN: u16 = 50;
+pub const ADVANCE_WIDTH_MAX: u16 = 3_000;
+
+/// 一次微调更新中需要修改的字段（None 表示保持该字段原值）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GlyphAdjustUpdate {
+    pub advance: Option<u16>,
+    pub offset_x: Option<i16>,
+    pub offset_y: Option<i16>,
+    pub scale: Option<f32>,
+    /// Some(true/false) 锁定或解锁；None 保持原锁定状态。
+    pub locked: Option<bool>,
+}
+
+impl GlyphAdjustUpdate {
+    /// 把非空字段按统一范围规则写入 entry（NaN/无穷缩放忽略，防止写出无法光栅化的轮廓）。
+    pub fn apply_to(self, entry: &mut GlyphEntry) {
+        if let Some(v) = self.locked { entry.locked = v; }
+        if let Some(v) = self.advance {
+            entry.advance_width = v.clamp(ADVANCE_WIDTH_MIN, ADVANCE_WIDTH_MAX);
+        }
+        let off_limit = ADJUST_OFFSET_LIMIT as i16;
+        if let Some(v) = self.offset_x {
+            entry.offset_x = v.clamp(-off_limit, off_limit);
+        }
+        if let Some(v) = self.offset_y {
+            entry.offset_y = v.clamp(-off_limit, off_limit);
+        }
+        if let Some(v) = self.scale.filter(|s| s.is_finite()) {
+            entry.scale = (v.clamp(ADJUST_SCALE_MIN, ADJUST_SCALE_MAX) * 1000.0).round() / 1000.0;
+        }
+    }
+}
 
 /// 字符未设置自定义字宽时的默认经验字宽：全角 1000、半角 500。
 pub fn default_advance_fallback(ch: char) -> u16 {

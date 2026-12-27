@@ -273,7 +273,7 @@ impl StudioApp {
                     this.refresh_from_project();
                     if s.total_chars_written > 0 || s.skipped > 0 {
                         this.step = Step::Library;
-                        this.selected_char = None;
+                        this.selected_chars.clear();
                         this.set_status(
                             format!("已收进字库：新增 {} 字，保留新写法 {} 个，覆盖 {} 字{}。",
                                 s.added_new, s.added_candidate, s.overwritten,

@@ -49,15 +49,14 @@ pub struct PhotoSheet {
     pub s_scale: Entity<SliderState>,
     pub s_offx: Entity<SliderState>,
     pub s_offy: Entity<SliderState>,
-    pub s_adv: Entity<SliderState>,
     pub preview_cache: Option<(String, Arc<RenderImage>)>,
     pub compare_cache: Option<(String, Arc<RenderImage>)>,
     pub error: Option<String>,
     pub _subs: Vec<Subscription>,
 }
 
-/// 后台线程执行的单字入库落盘序列：合并新候选 -> 更新字宽 -> 选中新候选。
-/// 与原有逐步调用保持完全相同的落盘内容与顺序，返回新候选的序号（第 N 次）。
+/// 后台线程执行的单字入库落盘序列：合并新候选（默认字宽为推荐自然字宽 adv）-> 选中新候选。
+/// 已存在条目的共享字宽不在这里强改（merge_glyphs 对新码点才写 default_advance），返回新候选序号。
 fn persist_photo_glyph(project: &core_model::Project, ch: char, svg: &str, sha: &str, adv: u16) -> Result<usize, String> {
     let page_id = format!("IMG-{:04X}", ch as u32);
     project.merge_glyphs(
@@ -71,7 +70,6 @@ fn persist_photo_glyph(project: &core_model::Project, ch: char, svg: &str, sha: 
         }],
         ConflictPolicy::KeepAsCandidate,
     )?;
-    project.update_adjustment(ch, Some(adv), None, None, None)?;
     let glyphs = project.load_glyphs()?;
     let entry = glyphs.get(&codepoint_key(ch)).ok_or("入库后未找到该字符条目")?;
     let cand = entry.candidates.iter()
@@ -175,14 +173,13 @@ impl StudioApp {
             if let Some(ch) = preset_char { s = s.default_value(ch.to_string()); }
             s
         });
-        let s_scale = cx.new(|_| SliderState::new().min(0.2).max(3.0).step(0.01).default_value(1.0f32));
-        let s_offx = cx.new(|_| SliderState::new().min(-500.0).max(500.0).step(5.0).default_value(0.0f32));
-        let s_offy = cx.new(|_| SliderState::new().min(-500.0).max(500.0).step(5.0).default_value(0.0f32));
-        let s_adv = cx.new(|_| SliderState::new().min(50.0).max(1500.0).step(10.0).default_value(1000.0f32));
+        let s_scale = cx.new(|_| SliderState::new().min(0.05).max(5.0).step(0.01).default_value(1.0f32));
+        let s_offx = cx.new(|_| SliderState::new().min(-2000.0).max(2000.0).step(1.0).default_value(0.0f32));
+        let s_offy = cx.new(|_| SliderState::new().min(-2000.0).max(2000.0).step(1.0).default_value(0.0f32));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&char_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify()));
-        for sl in [&s_scale, &s_offx, &s_offy, &s_adv] {
+        for sl in [&s_scale, &s_offx, &s_offy] {
             subs.push(cx.subscribe(sl, |_this: &mut Self, _e: Entity<SliderState>, _ev: &SliderEvent, cx| cx.notify()));
         }
 
@@ -192,7 +189,7 @@ impl StudioApp {
             neutral_bez: data.base_bez,
             photo_thumb: data.photo_thumb,
             paper_bg: rgba_to_render_image(paper_guide_canvas(280)),
-            char_input, s_scale, s_offx, s_offy, s_adv,
+            char_input, s_scale, s_offx, s_offy,
             preview_cache: None,
             compare_cache: None,
             error: None,
@@ -201,14 +198,14 @@ impl StudioApp {
         self.apply_photo_defaults_for_current_char(window, cx);
     }
 
-    fn sheet_sliders(&self, cx: &App) -> (u16, i16, i16, f32) {
+    fn sheet_sliders(&self, cx: &App) -> (i16, i16, f32) {
         use crate::studio::slider_single;
-        let Some(s) = &self.photo_sheet else { return (1000, 0, 0, 1.0) };
-        let adv = slider_single(&s.s_adv.read(cx).value()).round().clamp(50.0, 1500.0) as u16;
-        let ox = slider_single(&s.s_offx.read(cx).value()).round().clamp(-500.0, 500.0) as i16;
-        let oy = slider_single(&s.s_offy.read(cx).value()).round().clamp(-500.0, 500.0) as i16;
-        let sc = slider_single(&s.s_scale.read(cx).value()).clamp(0.2, 3.0);
-        (adv, ox, oy, sc)
+        let Some(s) = &self.photo_sheet else { return (0, 0, 1.0) };
+        let ox = slider_single(&s.s_offx.read(cx).value()).round();
+        let oy = slider_single(&s.s_offy.read(cx).value()).round();
+        let sc = slider_single(&s.s_scale.read(cx).value());
+        let lim = core_model::ADJUST_OFFSET_LIMIT as f32;
+        (ox.clamp(-lim, lim) as i16, oy.clamp(-lim, lim) as i16, sc.clamp(core_model::ADJUST_SCALE_MIN, core_model::ADJUST_SCALE_MAX))
     }
 
     /// 读取面板输入框里恰好 1 个字符（不过滤类别；不额外分配 String）。
@@ -223,33 +220,24 @@ impl StudioApp {
 
     /// 把滑块刻度同步为当前字符的推荐值（仅改变刻度显示；预览与提交不依赖这次同步是否已执行）。
     fn apply_photo_defaults_for_current_char(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(sheet) = &self.photo_sheet else { return };
-        let ch = self.current_char_opt(cx).unwrap_or('中');
-        let neutral = sheet.neutral_bez.clone();
-        let (_, adv_rec) = core_vector::photo_initial_layout(ch, &neutral);
         if let Some(s) = self.photo_sheet.as_mut() {
             s.error = None;
             s.s_scale.update(cx, |s, cx| s.set_value(1.0f32, window, cx));
             s.s_offx.update(cx, |s, cx| s.set_value(0.0f32, window, cx));
             s.s_offy.update(cx, |s, cx| s.set_value(0.0f32, window, cx));
-            s.s_adv.update(cx, |s, cx| s.set_value(adv_rec as f32, window, cx));
         }
     }
 
     /// 预览与收进字库共用的纯计算：现场读当前输入字符（未填时先用 '中' 落位，保证预览不压在基线下），
-    /// 从不变的 neutral_bez 现场算推荐落位（中心基准 adv_rec），大小/高低/左右滑块始终相对该基准框缩放平移，
-    /// 字间距改成 adv_s 时整体平移半个字宽差保持字形在新字宽内居中。返回 (最终轮廓, adv, ox, oy, sc, 预览字符)。
+    /// 从不变的 neutral_bez 现场算推荐落位（中心基准 adv_rec），大小/高低/左右滑块相对该基准框缩放平移，
+    /// 字宽固定取推荐自然字宽 adv_rec。返回 (最终轮廓, adv, ox, oy, sc, 预览字符)。
     fn current_final_bez(&self, cx: &App) -> (BezPath, u16, i16, i16, f32, char) {
         let Some(sheet) = &self.photo_sheet else { return (BezPath::new(), 1000, 0, 0, 1.0, '中') };
         let ch = self.current_char_opt(cx).unwrap_or('中');
         let (placed, adv_rec) = core_vector::photo_initial_layout(ch, &sheet.neutral_bez);
-        let (adv_s, ox_s, oy_s, sc_s) = self.sheet_sliders(cx);
-        let mut final_bez = core_font::apply_adjustment(&placed, adv_rec, sc_s, ox_s, oy_s);
-        let shift_x = (adv_s as f64 - adv_rec as f64) / 2.0;
-        if shift_x != 0.0 {
-            final_bez.apply_affine(kurbo::Affine::translate((shift_x, 0.0)));
-        }
-        (final_bez, adv_s, ox_s, oy_s, sc_s, ch)
+        let (ox_s, oy_s, sc_s) = self.sheet_sliders(cx);
+        let final_bez = core_font::apply_adjustment(&placed, sc_s, ox_s, oy_s);
+        (final_bez, adv_rec, ox_s, oy_s, sc_s, ch)
     }
 
     pub fn pick_photo_for_sheet(&mut self, preset_char: Option<char>, cx: &mut Context<Self>) {
@@ -320,9 +308,7 @@ impl StudioApp {
         let (e_scale, e_ox, e_oy) = existing.map(|e| (e.scale, e.offset_x, e.offset_y)).unwrap_or((1.0, 0, 0));
         // 抵消 entry 已有的共享 scale/offset 微调（若新条目则 e_scale=1,e_ox=e_oy=0，M 即单位矩阵），
         // 使 compile_ttf 对存盘 SVG 施加 entry 参数后精确还原 final_bez，同时旧候选参数分毫不动。
-        let m = core_font::adjustment_affine(adv, e_scale, e_ox, e_oy);
-        let mut stored_bez = final_bez.clone();
-        stored_bez.apply_affine(m.inverse());
+        let stored_bez = core_font::bake_into_base(&final_bez, e_scale, e_ox, e_oy);
         let svg = core_vector::write_glyph_svg(&stored_bez, core_vector::SVG_BASELINE_Y);
         let sha = sheet.source_sha256.clone();
         let had_before = existing.map(|e| e.candidates.len()).unwrap_or(0);
@@ -334,7 +320,8 @@ impl StudioApp {
                     this.photo_sheet = None;
                     this.refresh_from_project();
                     this.just_added_char = Some(ch);
-                    this.selected_char = Some(ch);
+                    this.selected_chars.clear();
+                    this.selected_chars.insert(ch);
                     this.pending_slider_sync = Some(ch);
                     this.step = Step::Library;
                     this.set_status(
@@ -385,7 +372,7 @@ fn render_photo_right_col(
     sliders: (u16, i16, i16, f32),
     cx: &mut Context<StudioApp>,
 ) -> Div {
-    let (adv, ox, oy, sc) = sliders;
+    let (ox, oy, sc) = (sliders.1, sliders.2, sliders.3);
     let compact_slider = |label: &str, val: String, st: &Entity<SliderState>| {
         div().flex_1().min_w(px(0.)).flex().flex_col().gap_1()
             .child(div().flex().justify_between().pr_1()
@@ -414,9 +401,8 @@ fn render_photo_right_col(
                 ),
         )
         .child(div().flex().gap_3().child(compact_slider("大小", format!("{:.0}%", sc * 100.0), &sheet.s_scale))
-            .child(compact_slider("高低", format!("{oy}"), &sheet.s_offy)))
-        .child(div().flex().gap_3().child(compact_slider("左右位置", format!("{ox}"), &sheet.s_offx))
-            .child(compact_slider("字间距", format!("{adv}"), &sheet.s_adv)))
+            .child(compact_slider("高低", format!("{oy}"), &sheet.s_offy))
+            .child(compact_slider("左右位置", format!("{ox}"), &sheet.s_offx)))
         .child(div().flex().items_center().justify_between()
             .child(muted_text("对着浅青基线对齐；换字会自动摆推荐大小。"))
             .child(outline_btn("btn-photo-reset-adjust", "恢复推荐位置", false)

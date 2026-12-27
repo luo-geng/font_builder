@@ -1,4 +1,4 @@
-//! /code-review 修复项的回归测试：校样字间距滑块、恢复默认、Kerning 保存失败原子性。
+//! 回归测试：校样去字间距自动字宽与中心缩放、恢复默认、Kerning 保存失败原子性。
 
 use std::time::Duration;
 
@@ -46,41 +46,24 @@ fn bbox_of(b: &kurbo::BezPath) -> kurbo::Rect {
 }
 
 #[gpui_kit::test]
-async fn photo_sheet_adv_slider_change_sticks_and_recenters_glyph(cx: &mut TestAppContext) {
+async fn photo_sheet_without_adv_slider_uses_natural_centered_width_and_center_scale(cx: &mut TestAppContext) {
     let (handle, view, tmp) = open_project_studio(cx);
 
-    // 画一个左右对称的方块照片当「口」
-    let photo = tmp.path().join("kou.png");
+    // 画一个不对称矩形（宽 120、高 180）当手写的 'o'
+    let photo = tmp.path().join("rect_o.png");
     let mut img = image::RgbImage::from_pixel(400, 400, image::Rgb([252, 252, 250]));
     for y in 110..290 {
-        for x in 110..290 {
-            let on = x < 135 || x >= 265 || y < 135 || y >= 265;
-            if on { img.put_pixel(x, y, image::Rgb([24, 28, 34])); }
-        }
+        for x in 140..260 { img.put_pixel(x, y, image::Rgb([24, 28, 34])); }
     }
     img.save(&photo).unwrap();
 
-    view.update(cx, |this, cx| this.start_photo_sheet_from_file(photo, Some('口'), cx));
+    view.update(cx, |this, cx| this.start_photo_sheet_from_file(photo, Some('o'), cx));
     let h_any: AnyWindowHandle = handle.into();
     cx.wait_for(h_any, Duration::from_secs(30), |w, app| {
         w.render_frame(app);
         view.read(app).photo_sheet.is_some()
     }).await;
 
-    let s_adv: Entity<SliderState> = view.read_with(cx, |this, _| this.photo_sheet.as_ref().unwrap().s_adv.clone());
-    let adv0 = view.read_with(cx, |_this, app| single(s_adv.read(app).value())) as u16;
-    let adv_new = adv0 + 200;
-
-    // 把字间距滑块改到非推荐值，连续渲染两帧验证不会被回写拉回推荐值
-    on_window(&handle, cx, |window, app| {
-        s_adv.update(app, |s, cx| s.set_value(adv_new as f32, window, cx));
-        window.render_frame(app);
-        window.render_frame(app);
-    });
-    let adv_after_render = view.read_with(cx, |_this, app| single(s_adv.read(app).value())) as u16;
-    assert_eq!(adv_after_render, adv_new, "字间距滑块设为非推荐值后不得在 render 中被拉回推荐值 {adv0}");
-
-    // 收进字库并校验落盘字宽与新字宽下的居中位置
     on_window(&handle, cx, |window, app| {
         window.render_frame(app);
         window.click("btn-photo-commit", app);
@@ -89,20 +72,61 @@ async fn photo_sheet_adv_slider_change_sticks_and_recenters_glyph(cx: &mut TestA
         !view.read(app).busy && view.read(app).photo_sheet.is_none()
     }).await;
 
-    let (entry_adv, bez) = view.read_with(cx, |this, _| {
+    let (entry_adv, entry_sc, entry_ox, entry_oy, base_bez) = view.read_with(cx, |this, _| {
         let p = this.project.as_ref().unwrap();
-        let e = this.glyphs.get(&codepoint_key('口')).unwrap().clone();
+        let e = this.glyphs.get(&codepoint_key('o')).unwrap().clone();
         let cand = e.active_candidate().unwrap();
         let svg = std::fs::read_to_string(p.root.join(&cand.svg_path)).unwrap();
-        let bez = core_vector::svg_to_bez(&svg).unwrap();
-        (e.advance_width, bez)
+        (e.advance_width, e.scale, e.offset_x, e.offset_y, core_vector::svg_to_bez(&svg).unwrap())
     });
-    assert_eq!(entry_adv, adv_new, "提交后的 entry.advance_width 应等于用户设定的字间距");
-    // 提交时 entry scale=1/ox=0/oy=0（新条目），最终轮廓即存盘 SVG 轮廓
-    let bb = bbox_of(&bez);
-    let center_x = (bb.min_x() + bb.max_x()) / 2.0;
-    assert!((center_x - adv_new as f64 / 2.0).abs() < 15.0,
-        "字宽改为 {adv_new} 后字形中心应在新字宽中线 {} 附近，实测 {center_x}", adv_new as f64 / 2.0);
+    let base_bb = bbox_of(&base_bez);
+    assert_eq!((entry_sc, entry_ox, entry_oy), (1.0, 0, 0), "无字间距滑块后新拍照条目保持默认 scale/offset");
+    assert!((entry_adv as f64 - (base_bb.width() + 90.0)).abs() < 2.0,
+        "字宽自动取墨迹宽 + 左右 45：adv={entry_adv}, 墨迹宽={}", base_bb.width());
+    let center_x = (base_bb.min_x() + base_bb.max_x()) / 2.0;
+    assert!((center_x - entry_adv as f64 / 2.0).abs() < 3.0, "半角字墨迹中心应落在自身字宽中线上，实测 {center_x}");
+
+    // 检查器改大小直接绕墨迹中心：把大小滑块设为 260%，另外两个滑块数值必须保持不变、墨迹中心不动
+    on_window(&handle, cx, |window, app| {
+        view.update(app, |this, cx| {
+            this.select_char('o', window, cx);
+        });
+        this_off_s_scale_set(&view, app, window, 2.6);
+        window.render_frame(app);
+    });
+    on_window(&handle, cx, |_window, app| {
+        view.update(app, |this, app_cx| {
+            let ox = view_off(&this.s_offx, app_cx);
+            let oy = view_off(&this.s_offy, app_cx);
+            let sc_now = slider_val(&this.s_scale, app_cx);
+            assert_eq!((ox, oy), (0, 0), "拖大小滑块不允许再改写高低/左右滑块的数值");
+            assert!((sc_now - 2.6).abs() < 1e-4);
+            let bb_after = bbox_of(&core_font::apply_adjustment(&base_bez, sc_now, ox, oy));
+            let after_cx = (bb_after.min_x() + bb_after.max_x()) / 2.0;
+            let after_cy = (bb_after.min_y() + bb_after.max_y()) / 2.0;
+            let before_cx = (base_bb.min_x() + base_bb.max_x()) / 2.0;
+            let before_cy = (base_bb.min_y() + base_bb.max_y()) / 2.0;
+            assert!((after_cx - before_cx).abs() < 2.0 && (after_cy - before_cy).abs() < 2.0,
+                "放大到 260% 后墨迹中心应原地不动：({after_cx:.1},{after_cy:.1}) vs ({before_cx:.1},{before_cy:.1})");
+            let (adv_now, ..) = this.current_adjust_for('o', app_cx);
+            assert_eq!(adv_now, entry_adv, "改大小滑块不改变字宽");
+        });
+    });
+}
+
+fn this_off_s_scale_set(view: &Entity<StudioApp>, app: &mut App, window: &mut Window, v: f32) {
+    view.update(app, |this, cx| {
+        let s = this.s_scale.clone();
+        s.update(cx, |st, cx| st.set_value(v, window, cx));
+    });
+}
+
+fn view_off(e: &Entity<SliderState>, app: &App) -> i16 {
+    single(e.read(app).value()).round() as i16
+}
+
+fn slider_val(e: &Entity<SliderState>, app: &App) -> f32 {
+    single(e.read(app).value())
 }
 
 #[gpui_kit::test]
@@ -128,9 +152,9 @@ async fn reset_adjust_preserves_visual_shape_and_natural_width(cx: &mut TestAppC
     let check_reset = |handle: &WindowHandle<Root>, cx: &mut TestAppContext| {
         let before_bb = on_window_ret(handle, cx, |_window, app| {
             view.update(app, |this, _| {
-                let (adv, ox, oy, sc) = { let e = this.glyphs.get(&codepoint_key('W')).unwrap(); (e.advance_width, e.offset_x, e.offset_y, e.scale) };
+                let (ox, oy, sc) = { let e = this.glyphs.get(&codepoint_key('W')).unwrap(); (e.offset_x, e.offset_y, e.scale) };
                 let base = this.active_bez('W').unwrap();
-                bbox_of(&core_font::apply_adjustment(&base, adv, sc, ox, oy))
+                bbox_of(&core_font::apply_adjustment(&base, sc, ox, oy))
             })
         });
         on_window(&handle, cx, |window, app| {
@@ -141,7 +165,7 @@ async fn reset_adjust_preserves_visual_shape_and_natural_width(cx: &mut TestAppC
             view.update(app, |this, _| {
                 let (adv, ox, oy, sc) = { let e = this.glyphs.get(&codepoint_key('W')).unwrap(); (e.advance_width, e.offset_x, e.offset_y, e.scale) };
                 let base = this.active_bez('W').unwrap();
-                (bbox_of(&core_font::apply_adjustment(&base, adv, sc, ox, oy)), adv, sc, ox, oy)
+                (bbox_of(&core_font::apply_adjustment(&base, sc, ox, oy)), adv, sc, ox, oy)
             })
         });
             assert_eq!((e_sc, e_ox, e_oy), (1.0, 0, 0), "恢复默认后 scale/offset 应归零");

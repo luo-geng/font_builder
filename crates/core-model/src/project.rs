@@ -17,7 +17,7 @@ const KERNING_FILE: &str = "kerning.json";
 const TEMPLATE_MAP_FILE: &str = "templates/template_map.json";
 use crate::timefmt::now_stamp;
 use crate::types::{
-    Candidate, ConflictPolicy, GlyphEntry, ProjectMeta, TemplateMap, codepoint_key,
+    Candidate, ConflictPolicy, GlyphAdjustUpdate, GlyphEntry, ProjectMeta, TemplateMap, codepoint_key,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -88,6 +88,7 @@ impl Project {
             prompt_font_path: None,
             prompt_font_index: 0,
             prompt_font_label: None,
+            adjust_center_model: true,
         };
         atomic_write_json(&root.join(PROJECT_META_FILE), &meta).map_err(|e| e.to_string())?;
         atomic_write_json(&root.join(GLYPHS_FILE), &BTreeMap::<String, GlyphEntry>::new()).map_err(|e| e.to_string())?;
@@ -192,6 +193,9 @@ impl Project {
         let mut stats = MergeStats::default();
         let mut orphan_svgs: BTreeSet<String> = BTreeSet::new();
 
+        // 同一次合并入库共用一个时间戳：既让界面「按时间批次」看到完整的一批，
+        // 也避免大批量逐字写 SVG 跨过整秒被拆成多个碎批次。
+        let imported_at = now_stamp().1;
         for item in items {
             let key = codepoint_key(item.ch);
             if let Some(existing) = glyphs.get(&key) {
@@ -213,7 +217,7 @@ impl Project {
                 source_pdf_sha256: item.source_pdf_sha256.clone(),
                 page_id: item.page_id.clone(),
                 preset_id: item.preset_id.clone(),
-                imported_at: now_stamp().1,
+                imported_at: imported_at.clone(),
             };
 
             if let Some(existing) = glyphs.get_mut(&key) {
@@ -252,6 +256,7 @@ impl Project {
                     offset_x: 0,
                     offset_y: 0,
                     scale: 1.0,
+                    locked: false,
                 },
             );
             stats.added_new += 1;
@@ -272,6 +277,7 @@ impl Project {
             offset_x: 0,
             offset_y: 0,
             scale: 1.0,
+            locked: false,
         });
         if entry.candidates.is_empty() && entry.advance_width != advance {
             entry.advance_width = advance;
@@ -294,6 +300,32 @@ impl Project {
         Ok(true)
     }
 
+    /// 批量更新字符级共享微调参数：一次持锁读表、批量改内存、一次原子写盘，
+    /// 避免多选/整批调整时对每个字各做一次整表读改写（既慢又会多次刷 `.bak`）。
+    /// **锁定硬保护**：已 `locked` 的条目若本次未显式要求 `locked = Some(false)` 解锁，整项跳过并计入返回的跳过数。
+    /// 返回 `(实际更新的条目数, 因锁定跳过的条目数)`；不存在的码点直接忽略。
+    pub fn update_adjustments_batch(&self, updates: &[(char, GlyphAdjustUpdate)]) -> Result<(usize, usize), String> {
+        if updates.is_empty() { return Ok((0, 0)); }
+        let _guard = glyphs_write_lock();
+        let mut glyphs = self.load_glyphs()?;
+        let mut changed = 0usize;
+        let mut skipped_locked = 0usize;
+        for (ch, update) in updates {
+            if let Some(entry) = glyphs.get_mut(&codepoint_key(*ch)) {
+                if entry.locked && update.locked != Some(false) {
+                    skipped_locked += 1;
+                    continue;
+                }
+                update.apply_to(entry);
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.save_glyphs(&glyphs)?;
+        }
+        Ok((changed, skipped_locked))
+    }
+
     pub fn update_adjustment(
         &self,
         ch: char,
@@ -302,15 +334,34 @@ impl Project {
         offset_y: Option<i16>,
         scale: Option<f32>,
     ) -> Result<bool, String> {
+        let update = GlyphAdjustUpdate { advance, offset_x, offset_y, scale, locked: None };
+        Ok(self.update_adjustments_batch(&[(ch, update)])?.0 > 0)
+    }
+
+    /// 坐标模型一次性等价迁移专用：在写锁内批量改写 `(scale 不变, ox, oy)` 并落盘（不受 locked 拦截，
+    /// 因为换算本身保持每个字的最终视觉轮廓逐点不变，锁定字同样要换算以保证屏幕外观不变）。
+    pub fn remap_adjust_offsets(&self, remaps: &[(char, i16, i16)]) -> Result<usize, String> {
+        if remaps.is_empty() { return Ok(0); }
         let _guard = glyphs_write_lock();
         let mut glyphs = self.load_glyphs()?;
-        let Some(entry) = glyphs.get_mut(&codepoint_key(ch)) else { return Ok(false) };
-        if let Some(v) = advance { entry.advance_width = v.clamp(50, 3000); }
-        if let Some(v) = offset_x { entry.offset_x = v.clamp(-2000, 2000); }
-        if let Some(v) = offset_y { entry.offset_y = v.clamp(-2000, 2000); }
-        if let Some(v) = scale { entry.scale = (v.clamp(0.2, 3.0) * 1000.0).round() / 1000.0; }
-        self.save_glyphs(&glyphs)?;
-        Ok(true)
+        let mut n = 0usize;
+        for (ch, ox, oy) in remaps {
+            if let Some(e) = glyphs.get_mut(&codepoint_key(*ch)) {
+                e.offset_x = *ox;
+                e.offset_y = *oy;
+                n += 1;
+            }
+        }
+        if n > 0 { self.save_glyphs(&glyphs)?; }
+        Ok(n)
+    }
+
+    /// 锁定或解锁指定字符（不受锁定拦截，原子批量落盘）；返回更新的条目数。
+    pub fn set_locked_batch(&self, chars: &[char], locked: bool) -> Result<usize, String> {
+        let updates: Vec<(char, GlyphAdjustUpdate)> = chars.iter().map(|&ch| {
+            (ch, GlyphAdjustUpdate { locked: Some(locked), ..Default::default() })
+        }).collect();
+        Ok(self.update_adjustments_batch(&updates)?.0)
     }
 }
 
