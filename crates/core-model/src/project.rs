@@ -81,7 +81,7 @@ impl Project {
             prompt_font_label: None,
         };
         atomic_write_json(&root.join("project.json"), &meta).map_err(|e| e.to_string())?;
-        atomic_write_json(&root.join("glyphs.json"), &crate::types::GlyphsIndex::new()).map_err(|e| e.to_string())?;
+        atomic_write_json(&root.join("glyphs.json"), &BTreeMap::<String, GlyphEntry>::new()).map_err(|e| e.to_string())?;
         atomic_write_json(&root.join("templates/template_map.json"), &TemplateMap::new()).map_err(|e| e.to_string())?;
         Ok(Self { root, meta })
     }
@@ -159,7 +159,17 @@ impl Project {
 
         for item in items {
             let key = codepoint_key(item.ch);
-            let now_iso = now_stamp().1;
+            if let Some(existing) = glyphs.get(&key) {
+                // 幂等：同源文件同一页同一字已存在候选则跳过；Skip 策略遇已有字也跳过。先判跳再建 UUID 避免白构造。
+                let duplicate = existing.candidates.iter().any(|c| {
+                    c.source_pdf_sha256 == item.source_pdf_sha256 && c.page_id == item.page_id
+                });
+                if duplicate || policy == ConflictPolicy::Skip {
+                    stats.skipped += 1;
+                    continue;
+                }
+            }
+
             let cand_id = Uuid::new_v4().simple().to_string()[..8].to_string();
             let rel_svg = format!("glyphs/{key}/{cand_id}.svg");
             let cand = Candidate {
@@ -168,60 +178,41 @@ impl Project {
                 source_pdf_sha256: item.source_pdf_sha256.clone(),
                 page_id: item.page_id.clone(),
                 preset_id: item.preset_id.clone(),
-                imported_at: now_iso,
+                imported_at: now_stamp().1,
             };
 
             if let Some(existing) = glyphs.get_mut(&key) {
-                // 幂等：同源文件同一页同一字已存在候选（或刚覆盖过）则跳过。
-                let duplicate = existing.candidates.iter().any(|c| {
-                    c.source_pdf_sha256 == item.source_pdf_sha256 && c.page_id == item.page_id
-                });
-                if duplicate {
-                    stats.skipped += 1;
-                    continue;
+                if policy == ConflictPolicy::Overwrite {
+                    for old in existing.candidates.drain(..) {
+                        orphan_svgs.insert(old.svg_path);
+                    }
                 }
-                match policy {
-                    ConflictPolicy::Skip => {
-                        stats.skipped += 1;
-                        continue;
-                    }
-                    ConflictPolicy::Overwrite => {
-                        for old in existing.candidates.drain(..) {
-                            orphan_svgs.insert(old.svg_path);
-                        }
-                        atomic_write(&self.root.join(&rel_svg), item.svg.as_bytes()).map_err(|e| e.to_string())?;
-                        let cid = cand.id.clone();
-                        existing.candidates.push(cand);
-                        existing.active_id = cid;
-                        // 覆盖时保留用户调好的位置/比例微调；若此前字宽是默认经验值则更新默认字宽。
-                        stats.overwritten += 1;
-                    }
-                    ConflictPolicy::KeepAsCandidate => {
-                        // 若该项目此前只有占位/空候选则直接激活，否则不改动当前选用。
-                        let was_empty = existing.candidates.is_empty();
-                        atomic_write(&self.root.join(&rel_svg), item.svg.as_bytes()).map_err(|e| e.to_string())?;
-                        let cid = cand.id.clone();
-                        existing.candidates.push(cand);
-                        if was_empty {
-                            existing.active_id = cid;
-                        }
-                        stats.added_candidate += 1;
-                    }
+                let activate = policy == ConflictPolicy::Overwrite || existing.candidates.is_empty();
+                atomic_write(&self.root.join(&rel_svg), item.svg.as_bytes()).map_err(|e| e.to_string())?;
+                let cid = cand.id.clone();
+                existing.candidates.push(cand);
+                if activate { existing.active_id = cid; }
+                if policy == ConflictPolicy::Overwrite {
+                    // 覆盖时保留用户调好的位置/比例微调与字宽。
+                    stats.overwritten += 1;
+                } else {
+                    stats.added_candidate += 1;
                 }
                 continue;
             }
 
-            // 新码点首次出现：连同 U+0020 这类无轮廓字符的显式条目可不走这里（见 ensure_space_glyph）。
-            let mut cands = Vec::new();
-            if !item.svg.is_empty() {
+            // 新码点首次出现：无轮廓占位条目（若 svg 为空）不写 SVG 文件。
+            let (active_id, candidates) = if item.svg.is_empty() {
+                (String::new(), Vec::new())
+            } else {
                 atomic_write(&self.root.join(&rel_svg), item.svg.as_bytes()).map_err(|e| e.to_string())?;
-                cands.push(cand);
-            }
+                (cand.id.clone(), vec![cand])
+            };
             glyphs.insert(
                 key,
                 GlyphEntry {
-                    active_id: cand_id_or_none(cands.first()),
-                    candidates: cands,
+                    active_id,
+                    candidates,
                     advance_width: item.default_advance,
                     offset_x: 0,
                     offset_y: 0,
@@ -234,13 +225,15 @@ impl Project {
         self.save_glyphs(&glyphs)?;
 
         // 只清理本次替换且不再被任何条目引用的旧 SVG 文件（精准清理自己的孤儿文件）。
-        let referenced: BTreeSet<&str> = glyphs
-            .values()
-            .flat_map(|g| g.candidates.iter().map(|c| c.svg_path.as_str()))
-            .collect();
-        for rel in orphan_svgs {
-            if !referenced.contains(rel.as_str()) {
-                let _ = fs::remove_file(self.root.join(rel));
+        if !orphan_svgs.is_empty() {
+            let referenced: BTreeSet<&str> = glyphs
+                .values()
+                .flat_map(|g| g.candidates.iter().map(|c| c.svg_path.as_str()))
+                .collect();
+            for rel in orphan_svgs {
+                if !referenced.contains(rel.as_str()) {
+                    let _ = fs::remove_file(self.root.join(rel));
+                }
             }
         }
         stats.total_chars_written = stats.added_new + stats.added_candidate + stats.overwritten;
@@ -251,7 +244,9 @@ impl Project {
     pub fn ensure_space_glyph(&self, advance: u16) -> Result<(), String> {
         let _guard = glyphs_write_lock();
         let mut glyphs = self.load_glyphs()?;
-        let entry = glyphs.entry(codepoint_key(' ')).or_insert_with(|| GlyphEntry {
+        let key = codepoint_key(' ');
+        let mut changed = !glyphs.contains_key(&key);
+        let entry = glyphs.entry(key).or_insert_with(|| GlyphEntry {
             active_id: String::new(),
             candidates: Vec::new(),
             advance_width: advance,
@@ -259,10 +254,12 @@ impl Project {
             offset_y: 0,
             scale: 1.0,
         });
-        if entry.candidates.is_empty() {
+        if entry.candidates.is_empty() && entry.advance_width != advance {
             entry.advance_width = advance;
+            changed = true;
         }
-        self.save_glyphs(&glyphs)
+        // 数值与条目本就已就绪时不重复整表落盘（多 PDF 连续导入会反复调这里）。
+        if changed { self.save_glyphs(&glyphs) } else { Ok(()) }
     }
 
     /// 在切换选用候选时保留用户的位置、比例、字宽微调。
@@ -296,10 +293,6 @@ impl Project {
         self.save_glyphs(&glyphs)?;
         Ok(true)
     }
-}
-
-fn cand_id_or_none(first: Option<&Candidate>) -> String {
-    first.map(|c| c.id.clone()).unwrap_or_default()
 }
 
 /// PostScript 名称只允许 ASCII 字母数字与连字符，长度 <= 63，且不含空格。

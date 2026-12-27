@@ -41,20 +41,23 @@ fn flatten_to_rings(bez: &BezPath) -> Vec<Vec<Point>> {
 
 /// 横线 y 切割该字的全部轮廓环，返回最左与最右交点 x；少于 2 个交点（擦尖/水平切线）视为该行无有效截面。
 fn slice_x_bounds(rings: &[Vec<Point>], y: f64) -> Option<(f64, f64)> {
-    let mut xs: Vec<f64> = Vec::new();
+    // 单遍扫描维护交点数与最左/最右 x（排序后的首尾值即最小/最大值），零堆分配零排序
+    let mut count = 0usize;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for ring in rings {
         for i in 0..ring.len() {
             let a = ring[i];
             let b = ring[(i + 1) % ring.len()];
             if (a.y <= y && b.y > y) || (b.y <= y && a.y > y) {
                 let t = (y - a.y) / (b.y - a.y);
-                xs.push(a.x + t * (b.x - a.x));
+                let x = a.x + t * (b.x - a.x);
+                lo = lo.min(x);
+                hi = hi.max(x);
+                count += 1;
             }
         }
     }
-    if xs.len() < 2 { return None; }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    Some((xs[0], *xs.last().unwrap()))
+    if count < 2 { None } else { Some((lo, hi)) }
 }
 
 /// 是否属于 Kerning 估算可能用到的字符（用于在 GUI 收集阶段先过滤掉海量汉字，避免主线程读盘解析）。
@@ -127,18 +130,25 @@ fn target_offset_kerning(ls: &PreparedShape, rs: &PreparedShape, target_gap: f64
     let k_want = (target_gap - cur_gap).round();
     if k_want.abs() < 8.0 { return None; }
 
-    let try_shift = |d: f64| -> Vec<Vec<Point>> {
+    // 复用同一份平移缓冲原地覆写坐标，避免回退试探的每一步都重新分配整套点环
+    let mut shifted = rs.rings.clone();
+    let collides_at = |d: f64, shifted: &mut Vec<Vec<Point>>| -> bool {
         let dx = ls.adv - d;
-        rs.rings.iter().map(|ring| ring.iter().map(|p| Point::new(p.x + dx, p.y)).collect()).collect()
+        for (dst_ring, src_ring) in shifted.iter_mut().zip(rs.rings.iter()) {
+            for (dst_p, src_p) in dst_ring.iter_mut().zip(src_ring.iter()) {
+                *dst_p = Point::new(src_p.x + dx, src_p.y);
+            }
+        }
+        shape_collides(&ls.rings, shifted)
     };
-    if k_want > 0.0 || !shape_collides(&ls.rings, &try_shift(-k_want)) {
+    if k_want > 0.0 || !collides_at(-k_want, &mut shifted) {
         let k = (k_want as i16).clamp(-600, 180);
         return if k.abs() >= 8 { Some(k) } else { None };
     }
     let max_d = (-k_want + 400.0).ceil() as i32;
     let mut last_ok = 0i32;
     for d in (0..=max_d).step_by(4) {
-        if shape_collides(&ls.rings, &try_shift(d as f64)) { break; }
+        if collides_at(d as f64, &mut shifted) { break; }
         last_ok = d;
     }
     let safe_k = (last_ok - 20).max(0);
@@ -152,15 +162,14 @@ pub fn auto_kern_pairs(glyphs: &[GlyphInput]) -> BTreeMap<String, i16> {
     let mut shapes: BTreeMap<char, PreparedShape> = BTreeMap::new();
     for g in glyphs {
         if !is_kern_candidate_char(g.ch) { continue; }
-        if let Some(bez) = &g.outline {
-            if bez.elements().is_empty() { continue; }
-            let adv = g.advance_width.clamp(50, 32767);
-            let adjusted = apply_adjustment(bez, adv, g.scale, g.offset_x, g.offset_y);
-            let rings = flatten_to_rings(&adjusted);
-            let bb = adjusted.bounding_box();
-            if !rings.is_empty() && bb.height() > 1.0 {
-                shapes.insert(g.ch, PreparedShape { rings, adv: adv as f64, y_min: bb.y0, y_max: bb.y1 });
-            }        }
+        let Some(bez) = g.outline.as_ref().filter(|b| !b.elements().is_empty()) else { continue };
+        let adv = crate::compile::u16_advance(g.advance_width);
+        let adjusted = apply_adjustment(bez, adv, g.scale, g.offset_x, g.offset_y);
+        let rings = flatten_to_rings(&adjusted);
+        let bb = adjusted.bounding_box();
+        if !rings.is_empty() && bb.height() > 1.0 {
+            shapes.insert(g.ch, PreparedShape { rings, adv: adv as f64, y_min: bb.y0, y_max: bb.y1 });
+        }
     }
 
     let mut out = BTreeMap::new();
@@ -168,30 +177,24 @@ pub fn auto_kern_pairs(glyphs: &[GlyphInput]) -> BTreeMap<String, i16> {
         for (&r, rs) in &shapes {
             let l_alpha = l.is_ascii_alphabetic();
             let r_alpha = r.is_ascii_alphabetic();
-            let is_target = (l_alpha && r_alpha) || is_whitelisted_punct_pair(l, r);
-            if !is_target { continue; }
+            let is_punct = is_whitelisted_punct_pair(l, r);
+            if !(l_alpha && r_alpha || is_punct) { continue; }
 
             // 取两个形状垂直墨迹范围的重叠区间：字母对自然落在主体带，高位引号对标点也自动落在引号所在高度
             let y_lo = ls.y_min.max(rs.y_min);
             let y_hi = ls.y_max.min(rs.y_max);
-            if y_hi - y_lo < 20.0 {
-                if is_whitelisted_punct_pair(l, r) {
-                    let tg = if is_cjk_or_fullwidth(l) { 50.0 } else { 45.0 };
-                    if let Some(k) = target_offset_kerning(ls, rs, tg) {
-                        out.insert(kerning_key(l, r), k);
-                    }
-                }
-                continue;
-            }
             let mut gaps: Vec<f64> = Vec::new();
-            for i in 1..=SAMPLE_ROWS {
-                let y = y_lo + (y_hi - y_lo) * (i as f64 / (SAMPLE_ROWS as f64 + 1.0));
-                if let (Some((_, l_right)), Some((r_left, _))) = (slice_x_bounds(&ls.rings, y), slice_x_bounds(&rs.rings, y)) {
-                    gaps.push((r_left + ls.adv) - l_right);
+            if y_hi - y_lo >= 20.0 {
+                for i in 1..=SAMPLE_ROWS {
+                    let y = y_lo + (y_hi - y_lo) * (i as f64 / (SAMPLE_ROWS as f64 + 1.0));
+                    if let (Some((_, l_right)), Some((r_left, _))) = (slice_x_bounds(&ls.rings, y), slice_x_bounds(&rs.rings, y)) {
+                        gaps.push((r_left + ls.adv) - l_right);
+                    }
                 }
             }
             if gaps.len() < 3 {
-                if is_whitelisted_punct_pair(l, r) {
+                // 重叠高度不足或有效截面太少：白名单标点搭配退到水平目标净空法
+                if is_punct {
                     let tg = if is_cjk_or_fullwidth(l) { 50.0 } else { 45.0 };
                     if let Some(k) = target_offset_kerning(ls, rs, tg) {
                         out.insert(kerning_key(l, r), k);

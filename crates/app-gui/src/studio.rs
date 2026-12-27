@@ -75,23 +75,24 @@ pub struct StudioApp {
     pub s_offx: Entity<SliderState>,
     pub s_offy: Entity<SliderState>,
     pub s_adv: Entity<SliderState>,
-    pub live_adjust: Option<(char, u16, i16, i16, f32)>,
+    pub live_adjust: Option<char>,
     /// 后台任务结束后需要同步滑块值的字符，在下次 render 拿到 Window 时执行。
     pub pending_slider_sync: Option<char>,
 
     _subscriptions: Vec<Subscription>,
 
-    thumb_cache: crate::lru::LruMap<String, Arc<RenderImage>>,
+    thumb_cache: crate::lru::LruMap<(String, u16, i16, i16, u32), Arc<RenderImage>>,
     missing_thumb_cache: crate::lru::LruMap<char, Arc<RenderImage>>,
     bez_cache: crate::lru::LruMap<String, Arc<BezPath>>,
     /// 后台并发任务计数（替代先结束的任务把共享 busy 提前清 false 的竞态）
     pub bg_task_count: usize,
     pub print_schematic_cache: Option<(String, Arc<RenderImage>)>,
     pub inspector_cache: Option<(String, Arc<RenderImage>)>,
-    pub typing_strip_cache: Option<(String, Arc<RenderImage>, u32, u32)>,
+    pub typing_strip_cache: Option<((String, u32, u64, Vec<(char, u16, i16, i16, u32, Option<String>)>), Arc<RenderImage>, u32, u32)>,
+    pub lib_filter_cache: Option<(u64, Filter, bool, Arc<Vec<char>>)>,
 }
 
-fn slider_single(v: &SliderValue) -> f32 {
+pub(crate) fn slider_single(v: &SliderValue) -> f32 {
     match v { SliderValue::Single(x) => *x, SliderValue::Range(a, _) => *a }
 }
 
@@ -119,30 +120,19 @@ impl StudioApp {
         let s_adv = cx.new(|_| SliderState::new().min(200.0).max(1500.0).step(10.0).default_value(500.0f32));
 
         let mut subscriptions = Vec::new();
-        subscriptions.push(cx.subscribe(&chars_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| {
-            cx.notify();
-        }));
-        subscriptions.push(cx.subscribe(&phrase_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| {
-            cx.notify();
-        }));
-        // 中英文名变化时刷新新建面板上的「保存位置」路径预览
-        subscriptions.push(cx.subscribe(&name_zh, |_this: &mut Self, _e, _ev: &InputEvent, cx| {
-            cx.notify();
-        }));
-        subscriptions.push(cx.subscribe(&name_en, |_this: &mut Self, _e, _ev: &InputEvent, cx| {
-            cx.notify();
-        }));
-        subscriptions.push(cx.subscribe(&kerning_left_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify()));
-        subscriptions.push(cx.subscribe(&kerning_right_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify()));
+        subscriptions.push(cx.subscribe(&chars_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify()));
+        // 中英文名变化时刷新新建面板上的「保存位置」路径预览；其余输入框变化只触发界面重绘
+        for input in [&phrase_input, &name_zh, &name_en, &kerning_left_input, &kerning_right_input] {
+            subscriptions.push(cx.subscribe(input, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify()));
+        }
 
         for s in [&s_scale, &s_offx, &s_offy, &s_adv] {
             subscriptions.push(cx.subscribe(s, |this: &mut Self, _e: Entity<SliderState>, ev: &SliderEvent, cx| {
                 let Some(ch) = this.selected_char else { return };
                 match ev {
                     SliderEvent::Change(_) => {
-                        let (adv, ox, oy, sc) = this.slider_values(cx);
-                        this.live_adjust = Some((ch, adv, ox, oy, sc));
-                        this.glyphs_rev += 1;
+                        // 只标记哪个字在调滑块，数值统一由 SliderState 提供；不 bump glyphs_rev 以免无关列表/缓存跟着每帧失效
+                        this.live_adjust = Some(ch);
                         cx.notify();
                     }
                     SliderEvent::Release(_) => {
@@ -188,10 +178,9 @@ impl StudioApp {
             print_schematic_cache: None,
             inspector_cache: None,
             typing_strip_cache: None,
+            lib_filter_cache: None,
         }
     }
-
-    pub fn project(&self) -> Option<Arc<Project>> { self.project.clone() }
 
     pub fn refresh_from_project(&mut self) {
         if let Some(p) = &self.project {
@@ -206,24 +195,45 @@ impl StudioApp {
         cx.notify();
     }
 
+    /// 弹出系统文件/目录选择框并在选定后于主线程执行 `on_pick`（统一各入口重复的异步对话框脚手架）。
+    pub(crate) fn prompt_pick_paths(
+        &mut self,
+        opts: PathPromptOptions,
+        on_pick: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let me = cx.entity();
+        cx.spawn(async move |_weak, acx: &mut AsyncApp| {
+            let rx = acx.update(|app| app.prompt_for_paths(opts));
+            if let Ok(Ok(Some(paths))) = rx.await {
+                me.update(acx, |this, cx| on_pick(this, paths, cx));
+            }
+        }).detach();
+    }
+
+    /// 挂载一个已打开/新建的项目对象并清空项目级会话状态（各入口特有的 UI 覆盖层清理由调用方补充）。
+    fn attach_project(&mut self, p: Project) -> Result<(), String> {
+        self.kerning = p.load_kerning()?;
+        self.project = Some(Arc::new(p));
+        self.import_batches.clear();
+        self.selected_char = None;
+        self.kerning_rev += 1;
+        self.show_kerning_panel = false;
+        self.refresh_from_project();
+        Ok(())
+    }
+
     pub fn open_project_at(&mut self, dir: &Path, cx: &mut Context<Self>) -> Result<(), String> {
         if self.busy {
             return Err("后台任务正在处理中，请等当前任务完成后再打开其他项目。".into());
         }
         let p = Project::open(dir)?;
         let root_str = p.root.display().to_string();
-        self.kerning = p.load_kerning()?;
-        self.project = Some(Arc::new(p));
-        self.glyphs = BTreeMap::new();
-        self.refresh_from_project();
-        self.import_batches.clear();
-        self.selected_char = None;
+        self.attach_project(p)?;
         self.photo_sheet = None;
         self.prompt_font_picker = None;
         self.just_added_char = None;
-        self.kerning_rev += 1;
-        self.show_kerning_panel = false;
-        let done = self.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
+        let done = crate::logic::done_char_count(&self.glyphs);
         self.step = if done > 0 { Step::Library } else { Step::Print };
         self.status = Some((format!("已打开项目（目录 {root_str}）"), false));
         cx.notify();
@@ -239,14 +249,7 @@ impl StudioApp {
         let fz = if fz.trim().is_empty() { fe.clone() } else { fz };
         // ps_name 交给 Project::create 内部统一 sanitize 一次，避免预清洗导致 -Regular 叠加两次
         let p = Project::create(dir, &fz, &fe, &fe)?;
-        self.kerning = p.load_kerning()?;
-        self.project = Some(Arc::new(p));
-        self.glyphs = BTreeMap::new();
-        self.import_batches.clear();
-        self.selected_char = None;
-        self.kerning_rev += 1;
-        self.show_kerning_panel = false;
-        self.refresh_from_project();
+        self.attach_project(p)?;
         let text: String = initial_chars.into_iter().collect();
         self.set_chars_text(text, window, cx);
         self.preset_id = "pen_a4".to_string();
@@ -277,7 +280,7 @@ impl StudioApp {
 
     /// 当前生效的 Kerning 字符对映射（关闭总开关时返回空表，预览与导出共用）。
     pub fn kerning_char_map(&self) -> BTreeMap<(char, char), i16> {
-        if self.kerning.enabled { self.kerning.effective_char_pairs() } else { BTreeMap::new() }
+        self.kerning.active_char_pairs()
     }
 
     pub fn current_preset(&self) -> Preset {
@@ -304,7 +307,7 @@ impl StudioApp {
 
     fn stored_adjust_for(&self, ch: char) -> (u16, i16, i16, f32) {
         self.glyphs.get(&codepoint_key(ch)).map(|e| (e.advance_width, e.offset_x, e.offset_y, e.scale))
-            .unwrap_or_else(|| (core_vector::default_advance_fallback(ch), 0, 0, 1.0))
+            .unwrap_or_else(|| (core_model::default_advance_fallback(ch), 0, 0, 1.0))
     }
 
     fn slider_values(&self, cx: &App) -> (u16, i16, i16, f32) {
@@ -315,30 +318,42 @@ impl StudioApp {
         (adv, ox, oy, sc)
     }
 
-    pub fn current_adjust_for(&self, ch: char, _cx: &App) -> (u16, i16, i16, f32) {
-        if let Some((lch, adv, ox, oy, sc)) = self.live_adjust {
-            if lch == ch { return (adv, ox, oy, sc); }
-        }
+    pub fn current_adjust_for(&self, ch: char, cx: &App) -> (u16, i16, i16, f32) {
+        if self.live_adjust == Some(ch) { return self.slider_values(cx); }
         self.stored_adjust_for(ch)
     }
 
     pub fn persist_live_adjust(&mut self, cx: &mut Context<Self>) {
-        if let Some((ch, _, _, _, _)) = self.live_adjust {
-            if let Some(p) = &self.project {
-                let (adv, ox, oy, sc) = self.slider_values(cx);
-                let _ = p.update_adjustment(ch, Some(adv), Some(ox), Some(oy), Some(sc));
+        let Some(ch) = self.live_adjust else { return };
+        if let Some(p) = &self.project {
+            let (adv, ox, oy, sc) = self.slider_values(cx);
+            // 写盘成功就同步更新内存里已加载的 entry（与 update_adjustment 内钳制公式一致），不再整表读盘重解析
+            if p.update_adjustment(ch, Some(adv), Some(ox), Some(oy), Some(sc)).unwrap_or(false) {
+                if let Some(e) = self.glyphs.get_mut(&codepoint_key(ch)) {
+                    e.advance_width = adv.clamp(50, 3000);
+                    e.offset_x = ox.clamp(-2000, 2000);
+                    e.offset_y = oy.clamp(-2000, 2000);
+                    e.scale = (sc.clamp(0.2, 3.0) * 1000.0).round() / 1000.0;
+                }
+                self.glyphs_rev += 1;
             }
-            self.live_adjust = None;
-            self.refresh_from_project();
-            cx.notify();
         }
+        self.live_adjust = None;
+        cx.notify();
     }
 
     pub fn reset_adjust_for(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.project.clone() {
             let natural_adv = self.normalize_active_candidate_for_reset(ch, &p);
-            let _ = p.update_adjustment(ch, Some(natural_adv), Some(0), Some(0), Some(1.0));
-            self.refresh_from_project();
+            if p.update_adjustment(ch, Some(natural_adv), Some(0), Some(0), Some(1.0)).unwrap_or(false) {
+                if let Some(e) = self.glyphs.get_mut(&codepoint_key(ch)) {
+                    e.advance_width = natural_adv.clamp(50, 3000);
+                    e.offset_x = 0;
+                    e.offset_y = 0;
+                    e.scale = 1.0;
+                }
+                self.glyphs_rev += 1;
+            }
         }
         self.select_char(ch, window, cx);
     }
@@ -349,28 +364,27 @@ impl StudioApp {
     fn normalize_active_candidate_for_reset(&mut self, ch: char, p: &Project) -> u16 {
         let (svg_rel, cand_id, adv, ox, oy, sc) = match self.glyphs.get(&codepoint_key(ch)).and_then(|e| e.active_candidate().map(|c| (e, c))) {
             Some((e, c)) => (c.svg_path.clone(), c.id.clone(), e.advance_width, e.offset_x, e.offset_y, e.scale),
-            None => return core_vector::default_advance_fallback(ch),
+            None => return core_model::default_advance_fallback(ch),
         };
-        let Some(base) = self.active_bez(ch) else { return core_vector::default_advance_fallback(ch) };
+        let Some(base) = self.active_bez(ch) else { return core_model::default_advance_fallback(ch) };
         let final_bez = core_font::apply_adjustment(&base, adv, sc, ox, oy);
         if sc != 1.0 || ox != 0 || oy != 0 {
             let svg = core_vector::write_glyph_svg(&final_bez, core_vector::SVG_BASELINE_Y);
             let _ = core_model::atomic_write(&p.root.join(&svg_rel), svg.as_bytes());
             self.bez_cache.remove(&cand_id);
         }
-        if core_model::is_cjk_or_fullwidth(ch) {
-            1000
-        } else {
-            let bb = kurbo::Shape::bounding_box(&final_bez);
-            (bb.width() + 90.0).round().clamp(50.0, 1500.0) as u16
-        }
+        core_model::natural_advance_for_ink(ch, kurbo::Shape::bounding_box(&final_bez).width())
     }
 
     pub fn switch_candidate(&mut self, ch: char, cand_id: &str, cx: &mut Context<Self>) {
         if let Some(p) = &self.project {
-            let _ = p.set_active_candidate(ch, cand_id);
             self.live_adjust = None;
-            self.refresh_from_project();
+            if p.set_active_candidate(ch, cand_id).unwrap_or(false) {
+                if let Some(e) = self.glyphs.get_mut(&codepoint_key(ch)) {
+                    e.active_id = cand_id.to_string();
+                }
+                self.glyphs_rev += 1;
+            }
             cx.notify();
         }
     }
@@ -390,7 +404,7 @@ impl StudioApp {
         let entry = self.glyphs.get(&codepoint_key(ch))?;
         let cand = entry.active_candidate()?;
         let (adv, ox, oy, sc) = self.current_adjust_for(ch, cx);
-        let key = format!("{}|{adv}|{ox}|{oy}|{sc:.3}", cand.id);
+        let key = (cand.id.clone(), adv, ox, oy, sc.to_bits());
         if let Some(t) = self.thumb_cache.get(&key) { return Some(t); }
         let bez = self.active_bez(ch)?;
         let img = crate::render_img::render_hand_glyph_paper(&bez, adv, sc, ox, oy, 96, false, true);

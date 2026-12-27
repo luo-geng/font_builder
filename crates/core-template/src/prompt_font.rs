@@ -4,7 +4,33 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ttf_parser::Face;
+use kurbo::BezPath;
+use ttf_parser::{Face, GlyphId, OutlineBuilder};
+
+#[derive(Default)]
+struct BezCollector {
+    path: BezPath,
+}
+
+impl OutlineBuilder for BezCollector {
+    fn move_to(&mut self, x: f32, y: f32) { self.path.move_to((x as f64, y as f64)); }
+    fn line_to(&mut self, x: f32, y: f32) { self.path.line_to((x as f64, y as f64)); }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.path.quad_to((x1 as f64, y1 as f64), (x as f64, y as f64));
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.path.curve_to((x1 as f64, y1 as f64), (x2 as f64, y2 as f64), (x as f64, y as f64));
+    }
+    fn close(&mut self) { self.path.close_path(); }
+}
+
+/// 把指定 gid 的字形轮廓读成 kurbo `BezPath`（字体单位坐标，Y 向上、基线 y=0）；无轮廓时返回 None。
+/// PDF 提示字与界面缺字参照字共用这一份 `ttf-parser -> kurbo` 桥接，GID 0 判断策略由各调用方自定。
+pub fn outline_glyph_bez(face: &Face, gid: GlyphId) -> Option<BezPath> {
+    let mut b = BezCollector::default();
+    face.outline_glyph(gid, &mut b)?;
+    Some(b.path)
+}
 
 /// 传入 PDF 生成器的本地提示字体数据（字节 + 合集内子字体索引）。
 #[derive(Debug, Clone)]

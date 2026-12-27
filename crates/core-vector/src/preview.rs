@@ -1,4 +1,4 @@
-use image::{GrayImage, Luma};
+use image::GrayImage;
 use kurbo::{Affine, BezPath, PathEl, Point};
 
 fn flatten(bez: &BezPath, steps_per_curve: usize) -> Vec<Vec<Point>> {
@@ -54,9 +54,12 @@ fn flatten(bez: &BezPath, steps_per_curve: usize) -> Vec<Vec<Point>> {
 /// 按非零环绕规则（non-zero winding）把字形轮廓填充到 GrayImage（输出 255=被填充，0=空白）。
 /// 与 TrueType 光栅器绕数判定一致：`口` 字腔内外环绕数相消，渲染为空心。
 pub fn render_bez_mask(bez: &BezPath, affine: Affine, width: u32, height: u32) -> GrayImage {
-    let polys: Vec<Vec<Point>> = flatten(bez, 12).into_iter().map(|poly| {
-        poly.into_iter().map(|p| affine * p).collect()
-    }).collect();
+    let mut polys = flatten(bez, 12);
+    for poly in &mut polys {
+        for p in poly.iter_mut() {
+            *p = affine * *p;
+        }
+    }
 
     // 预收集每条边 (y_min, y_max, x_at_ymin, slope_dx_per_y, dir)
     struct Edge { y0: f64, y1: f64, x0: f64, slope: f64, dir: i32 }
@@ -74,11 +77,25 @@ pub fn render_bez_mask(bez: &BezPath, affine: Affine, width: u32, height: u32) -
         }
     }
 
+    // 按行预分桶边下标，避免每条扫描线都全表扫描上千条边：
+    // 采样点在 y = py + 0.5，故 py + 0.5 ∈ [y0, y1) ⟺ py ∈ [ceil(y0-0.5), ceil(y1-0.5)-1]。
+    // 桶内按原 edges 下标升序插入，行内仍保留原判断，保证 crossings 序列与原全表扫描逐项相同。
+    let mut row_edges: Vec<Vec<u32>> = vec![Vec::new(); height as usize];
+    for (ei, e) in edges.iter().enumerate() {
+        let r0 = ((e.y0 - 0.5).ceil() as i64).max(0);
+        let r1 = (((e.y1 - 0.5).ceil() as i64) - 1).min(height as i64 - 1);
+        for r in r0..=r1 {
+            row_edges[r as usize].push(ei as u32);
+        }
+    }
+
     let mut img = GrayImage::new(width, height);
+    let mut crossings: Vec<(f64, i32)> = Vec::with_capacity(64);
     for py in 0..height {
+        crossings.clear();
         let y = py as f64 + 0.5;
-        let mut crossings: Vec<(f64, i32)> = Vec::new();
-        for e in &edges {
+        for &ei in &row_edges[py as usize] {
+            let e = &edges[ei as usize];
             if e.y0 <= y && y < e.y1 {
                 crossings.push((e.x0 + (y - e.y0) * e.slope, e.dir));
             }
@@ -86,37 +103,17 @@ pub fn render_bez_mask(bez: &BezPath, affine: Affine, width: u32, height: u32) -
         if crossings.is_empty() { continue; }
         crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut winding = 0i32;
+        let row = &mut img.as_mut()[(py * width) as usize..((py + 1) * width) as usize];
         for pair in crossings.windows(2) {
             let (x_a, d) = pair[0];
             let (x_b, _) = pair[1];
             winding += d;
             if winding != 0 && x_b > 0.0 && x_a < width as f64 {
-                let sx = x_a.max(0.0).ceil() as u32;
-                let ex = x_b.min(width as f64).ceil() as u32;
-                for px in sx.min(width)..ex.min(width) {
-                    img.put_pixel(px, py, Luma([255]));
-                }
+                let sx = (x_a.max(0.0).ceil() as u32).min(width) as usize;
+                let ex = (x_b.min(width as f64).ceil() as u32).min(width) as usize;
+                if sx < ex { row[sx..ex].fill(255); }
             }
         }
     }
     img
-}
-
-/// 生成适合字形网格缓存的 96×96 缩略图（透明背景上的深色字形轮廓）。
-pub fn render_thumbnail(bez: &BezPath, size: u32) -> image::RgbaImage {
-    // em 空间 y ∈ [-200, 850] 映射到缩略图，四边留 8% 边距
-    let margin = 0.08f64;
-    let inner = (1.0 - 2.0 * margin) * size as f64;
-    let scale = inner / 1050.0;
-    let affine = Affine::translate((margin * size as f64, margin * size as f64))
-        * Affine::scale(scale)
-        * Affine::translate((0.0, 200.0))
-        * Affine::scale_non_uniform(1.0, -1.0);
-    let mask = render_bez_mask(bez, affine, size, size);
-    let mut out = image::RgbaImage::new(size, size);
-    for (i, px) in mask.pixels().enumerate() {
-        let a = px.0[0];
-        out.as_mut()[i * 4..i * 4 + 4].copy_from_slice(&[30, 42, 50, a]);
-    }
-    out
 }

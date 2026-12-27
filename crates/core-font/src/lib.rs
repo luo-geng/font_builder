@@ -6,5 +6,5 @@ mod gpos;
 pub mod kerning;
 
 pub use compile::{FontError, FontMetricsInput, GlyphInput, compile_ttf};
-pub use convert::{apply_adjustment, collect_project_glyphs, to_quadratic_bezpath};
+pub use convert::{adjustment_affine, apply_adjustment, collect_project_glyphs, to_quadratic_bezpath};
 pub use kerning::{auto_kern_pairs, is_kern_candidate_char};

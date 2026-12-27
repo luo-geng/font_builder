@@ -14,7 +14,8 @@ pub use storage::{atomic_write, atomic_write_json, read_json};
 pub use timefmt::now_stamp;
 pub use types::{
     Candidate, ConflictPolicy, GlyphEntry, ProjectMeta, TemplateCell, TemplateEntry, TemplateMap,
-    codepoint_key, is_cjk_or_fullwidth, parse_codepoint_key,
+    HALF_GLYPH_LSB, codepoint_key, default_advance_fallback, is_cjk_or_fullwidth, natural_advance_for_ink,
+    parse_codepoint_key,
 };
 
 /// 计算字节串的 SHA-256 十六进制摘要（用于扫描 PDF 幂等去重）。

@@ -14,7 +14,7 @@ fn default_enabled() -> bool { true }
 /// 生成一对字符的存储键：用两个码点 U+XXXX 加单个空格分隔。
 /// 为什么不用逗号拼接？因为英文逗号「,」本身就可能参与 Kerning 对（例如标点与引号搭配），用空格分隔永远无歧义。
 pub fn kerning_key(left: char, right: char) -> String {
-    format!("U+{:04X} U+{:04X}", left as u32, right as u32)
+    format!("{} {}", crate::codepoint_key(left), crate::codepoint_key(right))
 }
 
 /// 严格解析 kerning_key 格式的字符串，非法字符串返回 None（不会 panic）。
@@ -53,20 +53,20 @@ impl KerningData {
     /// 手动层覆盖自动层同名字对；为 0 的手动值表示明确覆盖回「不调整」。
     pub fn effective_char_pairs(&self) -> BTreeMap<(char, char), i16> {
         let mut out = BTreeMap::new();
-        for (k, &v) in &self.auto {
-            if let Some(pair) = parse_kerning_key(k) {
-                let clamped = v.clamp(KERNING_MIN, KERNING_MAX);
-                if clamped != 0 { out.insert(pair, clamped); }
-            }
-        }
-        for (k, &v) in &self.manual {
-            if let Some(pair) = parse_kerning_key(k) {
-                out.remove(&pair); // 先清掉 auto 的非零项，保证 manual=0 能真正归零
+        for (layer, is_manual) in [(&self.auto, false), (&self.manual, true)] {
+            for (k, &v) in layer {
+                let Some(pair) = parse_kerning_key(k) else { continue };
+                if is_manual { out.remove(&pair); } // 先清掉 auto 的非零项，保证 manual=0 能真正归零
                 let clamped = v.clamp(KERNING_MIN, KERNING_MAX);
                 if clamped != 0 { out.insert(pair, clamped); }
             }
         }
         out
+    }
+
+    /// 实际排版生效的字符对：总开关 `enabled=false` 时为空表，否则取合并结果。
+    pub fn active_char_pairs(&self) -> BTreeMap<(char, char), i16> {
+        if self.enabled { self.effective_char_pairs() } else { BTreeMap::new() }
     }
 
     /// 查询某一对当前生效的值与来源（manual / auto / 默认 0）。
@@ -81,13 +81,15 @@ impl KerningData {
         (0, "未设置")
     }
 
-    /// 按 Kerning key 升序返回非零生效对列表（供界面展示列表用）。
-    pub fn effective_display_rows(&self) -> Vec<(char, char, i16, bool)> {
-        let mut rows = Vec::new();
-        for ((l, r), v) in self.effective_char_pairs() {
-            let is_manual = self.manual.contains_key(&kerning_key(l, r));
-            rows.push((l, r, v, is_manual));
-        }
-        rows
+    /// 按 Kerning key 升序返回前 `limit` 条非零生效对（供界面展示列表用，避免全量格式化键字符串）。
+    pub fn effective_display_rows(&self, limit: usize) -> Vec<(char, char, i16, bool)> {
+        self.effective_char_pairs()
+            .into_iter()
+            .take(limit)
+            .map(|((l, r), v)| {
+                let is_manual = self.manual.contains_key(&kerning_key(l, r));
+                (l, r, v, is_manual)
+            })
+            .collect()
     }
 }

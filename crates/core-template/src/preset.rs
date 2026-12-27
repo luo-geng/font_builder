@@ -34,9 +34,6 @@ impl MmRect {
         (dx * dx + dy * dy).sqrt()
     }
 
-    pub fn contains_point(&self, x_mm: f64, y_top_mm: f64) -> bool {
-        x_mm >= self.x && x_mm <= self.right() && y_top_mm >= self.y_top && y_top_mm <= self.bottom()
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

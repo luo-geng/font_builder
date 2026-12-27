@@ -42,6 +42,18 @@ pub struct GlyphInput {
     pub scale: f32,
 }
 
+impl GlyphInput {
+    pub fn from_entry(ch: char, outline: Option<BezPath>, entry: &core_model::GlyphEntry) -> Self {
+        Self {
+            ch, outline,
+            advance_width: entry.advance_width,
+            offset_x: entry.offset_x,
+            offset_y: entry.offset_y,
+            scale: entry.scale,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FontError {
     #[error("字体名称或坐标超出 TTF 可表示范围: {0}")]
@@ -79,7 +91,7 @@ fn i16_checked(v: f64, what: &str) -> Result<i16, FontError> {
     Ok(r as i16)
 }
 
-fn u16_advance(v: u16) -> u16 { v.clamp(50, 32767) }
+pub(crate) fn u16_advance(v: u16) -> u16 { v.clamp(50, 32767) }
 
 /// 编译完整的 TrueType 字体字节流。
 /// `kerning` 为 (左字符, 右字符) -> X 方向微调值（负数收紧、正数拉开，单位 font units）；空 map 时不写 GPOS 表。
@@ -95,11 +107,11 @@ pub fn compile_ttf(
     }
     // 始终确保半角空格在 cmap 与 hmtx 中（即使从未写过空格样本）
     sorted.entry(' ' as u32).or_insert(GlyphInput {
-        ch: ' ', outline: None, advance_width: 500, offset_x: 0, offset_y: 0, scale: 1.0,
+        ch: ' ', outline: None, advance_width: core_model::default_advance_fallback(' '), offset_x: 0, offset_y: 0, scale: 1.0,
     });
     // 全角空格 U+3000 无轮廓但必须有 1000 字宽映射（中文缩进常用，缺失会在排版中显示为 .notdef 方框）
     sorted.entry('\u{3000}' as u32).or_insert(GlyphInput {
-        ch: '\u{3000}', outline: None, advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0,
+        ch: '\u{3000}', outline: None, advance_width: core_model::default_advance_fallback('\u{3000}'), offset_x: 0, offset_y: 0, scale: 1.0,
     });
 
     let mut builder = GlyfLocaBuilder::new();
@@ -110,9 +122,8 @@ pub fn compile_ttf(
     builder.add_glyph(&Glyph::Simple(nd_simple.clone())).map_err(|e| FontError::Build(format!("{e:?}")))?;
 
     let mut metrics_h: Vec<LongMetric> = vec![LongMetric::new(500, nd_simple.bbox.x_min)];
-    let mut cmap_map: Vec<(char, GlyphId)> = Vec::new();
-    let mut char_to_gid: std::collections::BTreeMap<char, u16> = std::collections::BTreeMap::new();
-    let mut gids_sorted: Vec<u16> = Vec::new();
+    // char 升序即码点升序，直接兼作 Cmap 映射表、OS/2 首尾码点来源与 GPOS 的 GID 查找表
+    let mut char_to_gid: BTreeMap<char, u16> = BTreeMap::new();
 
     let mut max_points = nd_simple.contours.iter().map(|c| c.len()).sum::<usize>();
     let mut max_contours = nd_simple.contours.len();
@@ -128,29 +139,30 @@ pub fn compile_ttf(
 
     for (idx, (_, g)) in sorted.into_iter().enumerate() {
         let gid_val = (idx + 1) as u32;
-        let gid = GlyphId::new(gid_val);
         let adv = u16_advance(g.advance_width);
 
-        let glyph: Glyph = match &g.outline {
+        let (glyph, n_points, n_contours) = match &g.outline {
             Some(bez) if !bez.elements().is_empty() => {
                 let adjusted = apply_adjustment(bez, adv, g.scale, g.offset_x, g.offset_y);
                 let qbez = to_quadratic_bezpath(&adjusted, 0.5);
                 if qbez.elements().is_empty() {
-                    Glyph::Empty
+                    (Glyph::Empty, 0, 0)
                 } else {
                     let mut sg = SimpleGlyph::from_bezpath(&qbez).map_err(|e| FontError::Outline(format!("U+{:X}: {e:?}", g.ch as u32)))?;
                     sg.overlaps = true;
-                    Glyph::Simple(sg)
+                    let n_points = sg.contours.iter().map(|c| c.len()).sum::<usize>();
+                    let n_contours = sg.contours.len();
+                    (Glyph::Simple(sg), n_points, n_contours)
                 }
             }
-            _ => Glyph::Empty,
+            _ => (Glyph::Empty, 0, 0),
         };
 
         let (lsb, adv_out) = match glyph.bbox() {
             Some(b) => {
-                let _ = i16_checked(b.y_max as f64, "y_max")?;
-                max_points = max_points.max(if let Glyph::Simple(sg) = &glyph { sg.contours.iter().map(|c| c.len()).sum() } else { 0 });
-                max_contours = max_contours.max(if let Glyph::Simple(sg) = &glyph { sg.contours.len() } else { 0 });
+                i16_checked(b.y_max as f64, "y_max")?;
+                max_points = max_points.max(n_points);
+                max_contours = max_contours.max(n_contours);
                 bbox_union = bbox_union.union(b);
                 min_lsb = min_lsb.min(b.x_min as i32);
                 min_rsb = min_rsb.min(adv as i32 - b.x_max as i32);
@@ -164,9 +176,7 @@ pub fn compile_ttf(
 
         metrics_h.push(LongMetric::new(adv_out, lsb));
         builder.add_glyph(&glyph).map_err(|e| FontError::Build(format!("GID {gid_val}: {e:?}")))?;
-        cmap_map.push((g.ch, gid));
         char_to_gid.insert(g.ch, gid_val as u16);
-        gids_sorted.push(gid_val as u16);
 
         max_adv = max_adv.max(adv_out);
         if adv_out > 0 {
@@ -175,7 +185,7 @@ pub fn compile_ttf(
         }
     }
 
-    let num_glyphs = gids_sorted.len() + 1;
+    let num_glyphs = metrics_h.len();
     let (glyf, loca, loca_format) = builder.build();
 
     // --- head ---
@@ -234,8 +244,8 @@ pub fn compile_ttf(
     os2.panose_10 = [2, 0, 5, 3, 0, 0, 0, 0, 0, 0];
     os2.ach_vend_id = Tag::new(b"HWFT");
     os2.fs_selection = SelectionFlags::REGULAR;
-    let first_cp = cmap_map.first().map(|(c, _)| (*c as u32).min(0xFFFF) as u16).unwrap_or(32);
-    let last_cp = cmap_map.iter().map(|(c, _)| *c as u32).max().unwrap_or(32).min(0xFFFF) as u16;
+    let first_cp = char_to_gid.keys().next().map(|&c| (c as u32).min(0xFFFF) as u16).unwrap_or(32);
+    let last_cp = char_to_gid.keys().next_back().map(|&c| (c as u32).min(0xFFFF) as u16).unwrap_or(32);
     os2.us_first_char_index = first_cp;
     os2.us_last_char_index = last_cp;
     os2.s_typo_ascender = metrics.ascender;
@@ -264,7 +274,7 @@ pub fn compile_ttf(
     post.glyph_name_index = None;
     post.string_data = None;
 
-    let cmap = Cmap::from_mappings(cmap_map.iter().copied()).map_err(|e| FontError::Cmap(format!("{e:?}")))?;
+    let cmap = Cmap::from_mappings(char_to_gid.iter().map(|(&c, &g)| (c, GlyphId::new(g as u32)))).map_err(|e| FontError::Cmap(format!("{e:?}")))?;
     let hmtx = Hmtx::new(metrics_h, Vec::new());
 
     let mut fb = FontBuilder::new();

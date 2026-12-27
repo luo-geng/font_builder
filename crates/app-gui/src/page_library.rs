@@ -1,10 +1,8 @@
-use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::uniform_list;
@@ -29,26 +27,33 @@ struct CellUi {
 
 impl StudioApp {
     pub(crate) fn render_library_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let done_count = self.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
+        let done_count = crate::logic::done_char_count(&self.glyphs);
         let target_count = self.target_chars.len();
+        let cols = if self.selected_char.is_some() { 5 } else { 8 };
 
-        let mut all_chars = self.target_chars.clone();
-        let mut seen: BTreeSet<char> = all_chars.iter().copied().collect();
-        let mut extra: Vec<char> = self.glyphs.keys().filter_map(|k| parse_codepoint_key(k)).collect();
-        extra.sort();
-        for ch in extra {
-            if seen.insert(ch) { all_chars.push(ch); }
-        }
-
-        let filtered: Vec<char> = all_chars.into_iter().filter(|ch| {
-            glyph_matches_filter(*ch, crate::logic::char_is_done(&self.glyphs, *ch), self.filter)
-        }).collect();
+        // 列表筛选只在字库版本、筛选条件、列数模式变化时重算；动画/悬停/无关重绘直接复用 Arc 切片
+        let filtered: Arc<Vec<char>> = match &self.lib_filter_cache {
+            Some((rev, f, has_sel, list)) if *rev == self.glyphs_rev && *f == self.filter && *has_sel == self.selected_char.is_some() => list.clone(),
+            _ => {
+                let mut all_chars = self.target_chars.clone();
+                let mut seen: std::collections::HashSet<char> = all_chars.iter().copied().collect();
+                let mut extra: Vec<char> = self.glyphs.keys().filter_map(|k| parse_codepoint_key(k)).collect();
+                extra.sort();
+                for ch in extra {
+                    if seen.insert(ch) { all_chars.push(ch); }
+                }
+                let list: Vec<char> = all_chars.into_iter().filter(|ch| {
+                    glyph_matches_filter(*ch, crate::logic::char_is_done(&self.glyphs, *ch), self.filter)
+                }).collect();
+                let arc = Arc::new(list);
+                self.lib_filter_cache = Some((self.glyphs_rev, self.filter, self.selected_char.is_some(), arc.clone()));
+                arc
+            }
+        };
 
         let filter_bar = Filter::ALL.into_iter().fold(div().flex().flex_wrap().gap_1(), |row, f| {
-            let selected = self.filter == f;
             row.child(
-                if selected { Button::new(format!("filter-{}", f.label())).primary().label(f.label()) }
-                else { Button::new(format!("filter-{}", f.label())).outline().label(f.label()) }
+                toggle_btn(format!("filter-{}", f.label()), f.label(), false, self.filter == f)
                     .on_click(cx.listener(move |this, _, _, cx| { this.filter = f; cx.notify(); })),
             )
         });
@@ -58,11 +63,8 @@ impl StudioApp {
             .child(muted_text(format!("已写好 {done_count} 字{} · 当前 {} 格",
                 if target_count > 0 { format!(" / 目标 {target_count}") } else { String::new() }, filtered.len())));
 
-        let cols = if self.selected_char.is_some() { 5 } else { 8 };
-        // 只分块保存字符（纯文本不生成图像）；缩略图生成放进 uniform_list 闭包里按可见行按需执行，
-        // 避免字库几千字时每帧为不可见行解析 SVG 并触发缓存抖动。
-        let row_chunks: Vec<Vec<char>> = filtered.chunks(cols).map(|c| c.to_vec()).collect();
-        let row_count = row_chunks.len();
+        // 只按行号索引字符切片，不为每行分配 Vec；缩略图在 uniform_list 闭包里按可见行按需生成
+        let row_count = filtered.len().div_ceil(cols);
         let weak = cx.weak_entity();
 
         let grid: AnyElement = if self.project.is_none() {
@@ -81,9 +83,12 @@ impl StudioApp {
                         let cells_per_rows = weak.update(app, |this, app_cx| {
                             let mut out_rows: Vec<Vec<CellUi>> = Vec::new();
                             for r in range.clone() {
-                                if let Some(chars) = row_chunks.get(r) {
-                                    let mut cells = Vec::with_capacity(chars.len());
-                                    for &ch in chars {
+                                let start = r * cols;
+                                if start < filtered.len() {
+                                    let end = (start + cols).min(filtered.len());
+                                    let row_chars = &filtered[start..end];
+                                    let mut cells = Vec::with_capacity(row_chars.len());
+                                    for &ch in row_chars {
                                         let done = crate::logic::char_is_done(&this.glyphs, ch);
                                         let multi = this.glyphs.get(&codepoint_key(ch)).map(|e| e.candidates.len() > 1).unwrap_or(false);
                                         let selected = this.selected_char == Some(ch);
@@ -148,20 +153,24 @@ impl StudioApp {
         // 精确扣除侧栏、内边距、右侧检查器、卡片内边距与右侧缺字栏宽，保证预览图不被裁切
         let reserved = if self.selected_char.is_some() { 216.0 + 32.0 + 16.0 + 292.0 + 24.0 + 12.0 + 158.0 + 20.0 } else { 216.0 + 32.0 + 24.0 + 12.0 + 158.0 + 20.0 };
         let strip_max_w = ((vw - reserved).max(260.0)) as u32;
-        let strip_key = format!("{}|{}|{}|{}", phrase, self.glyphs_rev, self.kerning_rev, strip_max_w);
-        if self.typing_strip_cache.as_ref().map(|(k, _, _, _)| k != &strip_key).unwrap_or(true) {
-            let mut entries = Vec::new();
-            for ch in phrase.chars() {
-                let (adv, ox, oy, sc) = self.current_adjust_for(ch, cx);
-                let bez = self.active_bez(ch);
-                entries.push((ch, bez, adv, ox, oy, sc));
-            }
+        let mut entries = Vec::new();
+        let mut fingerprint = Vec::new();
+        for ch in phrase.chars() {
+            let (adv, ox, oy, sc) = self.current_adjust_for(ch, cx);
+            let bez = self.active_bez(ch);
+            let cand_id = self.glyphs.get(&codepoint_key(ch)).and_then(|e| e.active_candidate()).map(|c| c.id.clone());
+            fingerprint.push((ch, adv, ox, oy, sc.to_bits(), cand_id));
+            entries.push((ch, bez, adv, ox, oy, sc));
+        }
+        // 缓存键只看句中实际字符的参数与候选，不掺全局 glyphs_rev：拖句外其它字的滑块不重排打字条
+        let strip_key = (phrase, strip_max_w, self.kerning_rev, fingerprint);
+        if !self.typing_strip_cache.as_ref().is_some_and(|(k, ..)| k == &strip_key) {
             let (img, _) = render_typing_strip(&entries, &self.kerning_char_map(), strip_max_w);
             let (w, h) = (img.width(), img.height());
             let arc = rgba_to_render_image(img);
             self.typing_strip_cache = Some((strip_key, arc, w, h));
         }
-        let (_, strip_arc, strip_w, strip_h) = self.typing_strip_cache.clone().unwrap();
+        let (_, strip_arc, strip_w, strip_h) = self.typing_strip_cache.as_ref().unwrap();
 
         let missing_label = if missing.is_empty() {
             "这句话里的字都已经有了".to_string()
@@ -185,7 +194,7 @@ impl StudioApp {
                 div().flex().items_center().justify_between().gap_3()
                     .child(div().flex_1().min_w(px(0.)).overflow_hidden()
                         .child(div().border_1().border_color(rgb(RULE)).rounded_sm()
-                            .child(img(strip_arc).w(px(strip_w as f32)).h(px(strip_h as f32)))))
+                            .child(img(strip_arc.clone()).w(px(*strip_w as f32)).h(px(*strip_h as f32)))))
                     .child(
                         div().w(px(158.)).flex_none().flex().flex_col().items_end().gap_2()
                             .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(missing_label))
@@ -207,10 +216,11 @@ let left_col = div()
     }
 
     fn render_inspector(&mut self, ch: char, cx: &mut Context<Self>) -> AnyElement {
-        let entry = self.glyphs.get(&codepoint_key(ch)).cloned();
         let (adv, ox, oy, sc) = self.current_adjust_for(ch, cx);
-        let cand_list = entry.as_ref().map(|e| e.candidates.clone()).unwrap_or_default();
-        let active_id = entry.as_ref().map(|e| e.active_id.as_str()).unwrap_or("");
+        let (cand_list, active_id_owned) = self.glyphs.get(&codepoint_key(ch))
+            .map(|e| (e.candidates.clone(), e.active_id.clone()))
+            .unwrap_or_default();
+        let active_id = active_id_owned.as_str();
         let key = format!("{:?}|{}|{}|{}|{}|{}|{}|{}", self.selected_char, active_id, adv, ox, oy, sc, self.glyphs_rev, cand_list.len());
 
         let cached = self.inspector_cache.as_ref().and_then(|(k, arc)| if k == &key { Some(arc.clone()) } else { None });
@@ -229,8 +239,7 @@ let left_col = div()
             let cid = c.id.clone();
             let is_act = c.id == active_id;
             row.child(
-                if is_act { Button::new(format!("cand-btn-{idx}")).primary().label(format!("第 {} 次", idx + 1)) }
-                else { Button::new(format!("cand-btn-{idx}")).outline().label(format!("第 {} 次", idx + 1)) }
+                toggle_btn(format!("cand-btn-{idx}"), format!("第 {} 次", idx + 1), false, is_act)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.switch_candidate(ch, &cid, cx);
                     })),

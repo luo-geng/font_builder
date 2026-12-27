@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use core_font::{FontMetricsInput, GlyphInput, collect_project_glyphs, compile_ttf};
+use core_font::{FontMetricsInput, collect_project_glyphs, compile_ttf};
 use core_model::{ConflictPolicy, Project, codepoint_key};
 use core_template::preset::{A4_W_MM, CANONICAL_H, CANONICAL_W, CellToEm, Preset};
 use core_template::{
@@ -356,15 +356,7 @@ fn full_synthetic_roundtrip_pdf_to_font() {
     assert_eq!(mapped_chars, missing, "补字 PDF 格子里只能有所选缺字");
 
     // --- 编译 TTF 并全面验证 ---
-    let glyphs_final = project.load_glyphs().unwrap();
-    let mut compiled_inputs: Vec<GlyphInput> = Vec::new();
-    for (ch, bez, entry) in collect_project_glyphs(&project).unwrap() {
-        let _ = &glyphs_final;
-        compiled_inputs.push(GlyphInput {
-            ch, outline: bez, advance_width: entry.advance_width,
-            offset_x: entry.offset_x, offset_y: entry.offset_y, scale: entry.scale,
-        });
-    }
+    let compiled_inputs = collect_project_glyphs(&project).unwrap();
     let ttf = compile_ttf(&FontMetricsInput {
         family_en: project.meta.family_en.clone(),
         family_zh: project.meta.family_zh.clone(),

@@ -3,7 +3,6 @@ use svgtypes::{PathParser, PathSegment};
 
 /// SVG 文件坐标约定：viewBox `0 0 1000 1050`，基线位于 y = 850（Y 向下），向上对应字体 y_em = +850。
 pub const SVG_BASELINE_Y: f32 = 850.0;
-pub const SVG_VIEWBOX_H: f32 = 1050.0;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SvgParseError {

@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use gpui_kit::RenderImage;
 use image::{Rgba, RgbaImage};
-use kurbo::{BezPath, Point};
 
 use core_template::{Preset, PromptFontData};
 
@@ -23,21 +22,6 @@ fn stroke_rect_px(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, t: i32, c
     fill_rect_px(img, x, y + h - t, x + w, y + h, c);
     fill_rect_px(img, x, y, x + t, y + h, c);
     fill_rect_px(img, x + w - t, y, x + w, y + h, c);
-}
-
-fn map_curve_bottom(src: &BezPath, x_left_in_patch: f64, bx0: f64, base_y_in_patch: f64, by0: f64, s: f64) -> BezPath {
-    let f = |p: Point| Point::new(x_left_in_patch + (p.x - bx0) * s, base_y_in_patch - (p.y - by0) * s);
-    let mut out = BezPath::new();
-    for el in src.elements() {
-        match *el {
-            kurbo::PathEl::MoveTo(p) => out.move_to(f(p)),
-            kurbo::PathEl::LineTo(p) => out.line_to(f(p)),
-            kurbo::PathEl::QuadTo(c, p) => out.quad_to(f(c), f(p)),
-            kurbo::PathEl::CurveTo(c1, c2, p) => out.curve_to(f(c1), f(c2), f(p)),
-            kurbo::PathEl::ClosePath => out.close_path(),
-        }
-    }
-    out
 }
 
 /// 生成前 3 列 × 2 行的放大方格样张（提示字位置与 PDF 完全一致，可用自选本地提示字体）。
@@ -61,6 +45,8 @@ pub fn render_paper_detail_rgba(preset: &Preset, chars: &[char], prompt_font: Op
     let w = (pad * 2.0 + cols as f64 * box_px + (cols - 1) as f64 * col_gap_px) as u32;
     let h = (pad * 2.0 + rows as f64 * pitch_y - row_gap_px + 6.0) as u32;
     let mut buf = RgbaImage::from_pixel(w, h, Rgba([255, 255, 255, 255]));
+    // 自定义提示字体只解析一次 Face，6 个格子共用（原实现每画一个字就重新 parse 一遍字体文件）
+    let custom_face = prompt_font.and_then(|d| ttf_parser::Face::parse(&d.bytes, d.index).ok());
 
     for r in 0..rows as u16 {
         for c in 0..cols as u16 {
@@ -80,7 +66,7 @@ pub fn render_paper_detail_rgba(preset: &Preset, chars: &[char], prompt_font: Op
             // 提示字：与 PDF 相同的 prompt_rect_mm 目标框映射（固定缩放，不按单字外框拉伸）
             let idx = r as usize * preset.cols as usize + c as usize;
             if let Some(&ch) = chars.get(idx) {
-                if let Some((bez, upem)) = prompt_font_glyph_for(prompt_font, ch) {
+                if let Some((bez, upem)) = prompt_font_glyph_for(custom_face.as_ref(), ch) {
                     let b = kurbo::Shape::bounding_box(&bez);
                     if b.width() > 0.0 && b.height() > 0.0 {
                         let r_mm = preset.prompt_rect_mm(r, c, b.width(), b.height(), upem);
@@ -93,8 +79,8 @@ pub fn render_paper_detail_rgba(preset: &Preset, chars: &[char], prompt_font: Op
                         let pw = (rw.ceil() as u32) + 10;
                         let ph = (rh.ceil() as u32) + 10;
                         let b_in_patch = ph as f64 - 5.0;
-                        let local = map_curve_bottom(&bez, 5.0, b.x0, b_in_patch, b.y0, s);
-                        let mask = core_vector::render_bez_mask(&local, kurbo::Affine::IDENTITY, pw, ph);
+                        let aff = kurbo::Affine::new([s, 0.0, 0.0, -s, 5.0 - b.x0 * s, b_in_patch + b.y0 * s]);
+                        let mask = core_vector::render_bez_mask(&bez, aff, pw, ph);
                         let dst_x = (rx - 5.0).round() as i32;
                         let dst_y = ((ry + rh) - b_in_patch).round() as i32;
                         blit_mask(&mut buf, &mask, dst_x, dst_y, [36, 40, 46], 0.95);

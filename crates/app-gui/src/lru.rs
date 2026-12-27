@@ -6,46 +6,37 @@ use std::hash::Hash;
 
 pub struct LruMap<K, V> {
     cap: usize,
-    map: HashMap<K, V>,
-    last_used: HashMap<K, u64>,
+    map: HashMap<K, (V, u64)>,
     tick: u64,
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> LruMap<K, V> {
     pub fn new(cap: usize) -> Self {
-        Self { cap: cap.max(1), map: HashMap::new(), last_used: HashMap::new(), tick: 0 }
+        Self { cap: cap.max(1), map: HashMap::new(), tick: 0 }
     }
 
     pub fn get(&mut self, key: &K) -> Option<V> {
-        if !self.map.contains_key(key) { return None; }
+        // 单次哈希查找原地更新时间戳，不克隆键也不维护第二张哈希表
+        let (val, t) = self.map.get_mut(key)?;
         self.tick += 1;
-        self.last_used.insert(key.clone(), self.tick);
-        self.map.get(key).cloned()
+        *t = self.tick;
+        Some(val.clone())
     }
 
     pub fn insert(&mut self, key: K, value: V) {
         self.tick += 1;
-        if self.map.contains_key(&key) {
-            self.map.insert(key.clone(), value);
-            self.last_used.insert(key, self.tick);
-            return;
-        }
-        if self.map.len() >= self.cap {
-            // 淘汰 last_used 最小的那一项（只淘汰一个，保持缓存整体温热）
-            if let Some(oldest) = self.last_used.iter().min_by_key(|(_, t)| *t).map(|(k, _)| k.clone()) {
+        if !self.map.contains_key(&key) && self.map.len() >= self.cap {
+            // 淘汰时间戳最小的那一项（只淘汰一个，保持缓存整体温热）
+            if let Some(oldest) = self.map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
                 self.map.remove(&oldest);
-                self.last_used.remove(&oldest);
             }
         }
-        self.map.insert(key.clone(), value);
-        self.last_used.insert(key, self.tick);
+        self.map.insert(key, (value, self.tick));
     }
 
     pub fn remove(&mut self, key: &K) {
         self.map.remove(key);
-        self.last_used.remove(key);
     }
-
 }
 
 #[cfg(test)]

@@ -89,11 +89,7 @@ impl Render for StudioApp {
         let mut steps_col = div().flex().flex_col().gap_2();
         for s in NavStep::ALL {
             let active = self.step == s;
-            let btn = if active {
-                primary_btn(SharedString::from(format!("nav-{}", s.label())), s.label(), false)
-            } else {
-                outline_btn(SharedString::from(format!("nav-{}", s.label())), s.label(), false)
-            };
+            let btn = toggle_btn(SharedString::from(format!("nav-{}", s.label())), s.label(), false, active);
             steps_col = steps_col.child(
                 div().w_full().flex().flex_col().gap_1()
                     .child(btn.w_full().on_click(cx.listener(move |this, _, _, cx| {
@@ -105,11 +101,7 @@ impl Render for StudioApp {
             );
         }
 
-        let (done_cnt, target_cnt) = {
-            let done = self.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
-            let target = self.target_chars.len();
-            (done, target)
-        };
+        let (done_cnt, target_cnt) = (crate::logic::done_char_count(&self.glyphs), self.target_chars.len());
         let ratio = if target_cnt > 0 { (done_cnt as f32 / target_cnt as f32).min(1.0) } else { 0.0 };
         let progress_label = if target_cnt > 0 {
             format!("已写好 {done_cnt} / 目标 {target_cnt} 字")
@@ -181,7 +173,6 @@ impl Render for StudioApp {
         // 覆盖层：帮助说明
         if self.show_help_overlay {
             root = root.child(modal_backdrop(
-                "btn-close-help",
                 div().flex().flex_col().gap_3()
                     .child(page_title("打印和扫描小贴士"))
                     .child(body_text("1. 打印时用 A4 纸，100% 缩放或「适应页面」都可以，但不要裁掉页面四角的黑色小方块。"))
@@ -207,7 +198,7 @@ impl Render for StudioApp {
     }
 }
 
-fn modal_backdrop(_id: &str, card_content: AnyElement) -> AnyElement {
+fn modal_backdrop(card_content: AnyElement) -> AnyElement {
     div()
         .id("modal-backdrop")
         .occlude()

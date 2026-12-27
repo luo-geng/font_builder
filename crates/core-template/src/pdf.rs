@@ -63,23 +63,6 @@ fn push_show_text(ops: &mut Vec<Op>, font: PdfFontHandle, size_pt: f32, x_pt: Pt
     ops.push(Op::EndTextSection);
 }
 
-#[derive(Default)]
-struct OutlineCollector {
-    path: kurbo::BezPath,
-}
-
-impl ttf_parser::OutlineBuilder for OutlineCollector {
-    fn move_to(&mut self, x: f32, y: f32) { self.path.move_to((x as f64, y as f64)); }
-    fn line_to(&mut self, x: f32, y: f32) { self.path.line_to((x as f64, y as f64)); }
-    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        self.path.quad_to((x1 as f64, y1 as f64), (x as f64, y as f64));
-    }
-    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        self.path.curve_to((x1 as f64, y1 as f64), (x2 as f64, y2 as f64), (x as f64, y as f64));
-    }
-    fn close(&mut self) { self.path.close_path(); }
-}
-
 /// 把字形轮廓转成 PDF Polygon 的多条闭合环（PDF 坐标 Y 向上：基线 y=0，向上为正）。
 /// 二次贝塞尔按精确升阶公式转为三次曲线；外框与内孔放同一 Polygon 用 NonZero 一次填充，保证字腔镂空。
 fn glyph_to_polygon(path: &kurbo::BezPath, scale_pt: f64) -> Polygon {
@@ -161,10 +144,9 @@ fn push_qr_ops(ops: &mut Vec<Op>, qr: &QrCode, rect: &MmRect) {
 fn glyph_poly_for_face(face: &ttf_parser::Face, ch: char, em_mm: f64) -> Option<(Polygon, f64, f64)> {
     let gid = face.glyph_index(ch)?;
     if gid.0 == 0 { return None; }
-    let mut oc = OutlineCollector::default();
-    face.outline_glyph(gid, &mut oc)?;
+    let path = crate::prompt_font::outline_glyph_bez(face, gid)?;
     let scale_pt = (em_mm * 72.0 / 25.4) / face.units_per_em() as f64;
-    let p = glyph_to_polygon(&oc.path, scale_pt);
+    let p = glyph_to_polygon(&path, scale_pt);
     if p.rings.is_empty() { return None; }
     let mut min_y = f32::INFINITY;
     let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);

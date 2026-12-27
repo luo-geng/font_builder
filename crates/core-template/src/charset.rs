@@ -8,7 +8,7 @@ const HANZI_LEVEL1: &str = include_str!("../assets/hanzi_level1_3500.txt");
 /// 字帖不需要手写的字符：控制字符、半角空格 `' '`、全角空格 `'\u{3000}'`。
 /// 空格的字宽由字体编译直接定义（`U+0020` 默认 500，全角空格默认 1000），不画空框让人对着空气描。
 pub fn is_writable_char(ch: char) -> bool {
-    !ch.is_control() && ch != ' ' && ch != '\u{3000}' && !ch.is_whitespace()
+    !ch.is_control() && !ch.is_whitespace()
 }
 
 /// 去重且保持输入顺序，同时剔除不需要手写的空白/控制字符。
@@ -30,13 +30,6 @@ pub fn ascii_set() -> Vec<char> { ('!'..='~').collect() }
 pub fn zh_punctuation_set() -> Vec<char> {
     "，。！？；：、“”‘’（）《》【】—…、·～".chars().collect()
 }
-
-/// 常用半角英文标点（已包含在 ascii_set 中，单独提供便于只补标点）。
-pub fn ascii_punctuation_set() -> Vec<char> {
-    ascii_set().into_iter().filter(|c| !c.is_ascii_alphanumeric()).collect()
-}
-
-pub fn digits_set() -> Vec<char> { ('0'..='9').collect() }
 
 /// 取官方一级字表前 n 个字（n > 3500 时截到 3500）。
 pub fn hanzi_level1(n: usize) -> Vec<char> {

@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{RenderImage};
 use image::{Rgba, RgbaImage};
-use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
+use kurbo::{Affine, BezPath, Rect, Shape};
 
 use core_font::apply_adjustment;
 use core_model::Candidate;
@@ -38,18 +38,6 @@ pub fn load_candidate_bez(project_root: &std::path::Path, cand: &Candidate) -> O
     svg_to_bez(&svg).ok().map(Arc::new)
 }
 
-fn blend_px(buf: &mut RgbaImage, x: u32, y: u32, color: [u8; 3], alpha: f64) {
-    if x >= buf.width() || y >= buf.height() || alpha <= 0.0 { return; }
-    let a = alpha.clamp(0.0, 1.0);
-    let dst = buf.get_pixel_mut(x, y);
-    for i in 0..3 {
-        dst.0[i] = (dst.0[i] as f64 * (1.0 - a) + color[i] as f64 * a).round() as u8;
-    }
-    // source-over alpha 合成：必须更新 alpha，否则透明底缩略图的笔迹 alpha 仍为 0 导致看不见
-    let out_a = a * 255.0 + dst.0[3] as f64 * (1.0 - a);
-    dst.0[3] = out_a.round().clamp(0.0, 255.0) as u8;
-}
-
 fn overlay_mask(buf: &mut RgbaImage, mask: &image::GrayImage, color: [u8; 3], strength: f64) {
     blit_mask(buf, mask, 0, 0, color, strength);
 }
@@ -57,14 +45,33 @@ fn overlay_mask(buf: &mut RgbaImage, mask: &image::GrayImage, color: [u8; 3], st
 /// 把二值掩码按目标左上角偏移贴到目标图上（只遍历掩码自身的像素，避免全画布扫描）。
 pub fn blit_mask(buf: &mut RgbaImage, mask: &image::GrayImage, dx: i32, dy: i32, color: [u8; 3], strength: f64) {
     let (mw, mh) = mask.dimensions();
+    let (bw, bh) = (buf.width() as i32, buf.height() as i32);
+    let a = strength.clamp(0.0, 1.0);
+    if a <= 0.0 { return; }
+    let full = strength == 1.0;
+    let one_minus_a = 1.0 - a;
+    let (cr, cg, cb) = (color[0] as f64, color[1] as f64, color[2] as f64);
+    let mask_raw = mask.as_raw();
+    let buf_raw: &mut [u8] = buf.as_mut();
     for my in 0..mh {
-        for mx in 0..mw {
-            if mask.get_pixel(mx, my).0[0] > 0 {
-                let tx = dx + mx as i32;
-                let ty = dy + my as i32;
-                if tx >= 0 && ty >= 0 {
-                    blend_px(buf, tx as u32, ty as u32, color, strength);
-                }
+        let ty = dy + my as i32;
+        if ty < 0 || ty >= bh { continue; }
+        let mrow = &mask_raw[(my * mw) as usize..((my + 1) * mw) as usize];
+        for (mx, &mv) in mrow.iter().enumerate() {
+            if mv == 0 { continue; }
+            let tx = dx + mx as i32;
+            if tx < 0 || tx >= bw { continue; }
+            let idx = ((ty * bw + tx) as usize) * 4;
+            let dst = &mut buf_raw[idx..idx + 4];
+            if full {
+                dst.copy_from_slice(&[color[0], color[1], color[2], 255]);
+            } else {
+                // 与原 blend_px 逐字相同的浮点运算顺序，保证非 1.0 浓度下像素值完全一致
+                dst[0] = (dst[0] as f64 * one_minus_a + cr * a).round() as u8;
+                dst[1] = (dst[1] as f64 * one_minus_a + cg * a).round() as u8;
+                dst[2] = (dst[2] as f64 * one_minus_a + cb * a).round() as u8;
+                let out_a = a * 255.0 + dst[3] as f64 * one_minus_a;
+                dst[3] = out_a.round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -100,24 +107,33 @@ pub fn render_hand_glyph_paper(
     } else {
         RgbaImage::from_pixel(size, size, Rgba([255, 255, 255, 255]))
     };
-    let k = (size as f64) * 0.80 / 1000.0;
-    let tx = size as f64 / 2.0 - 500.0 * k;
-    let ty = size as f64 * 0.82; // y_em = 0 -> 画布像素 ty
-
+    let (k, tx, ty) = guide_metrics(size);
     if with_guides {
-        let cyan_soft = [0xC9, 0xEE, 0xF1];
-        let cyan_base = [0x8F, 0xD6, 0xDE];
-        draw_vline(&mut buf, (size / 2) as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.95) as i32, cyan_soft);
-        let mid_y = (ty - 400.0 * k).round() as i32;
-        draw_hline(&mut buf, mid_y, (size as f64 * 0.06) as i32, (size as f64 * 0.94) as i32, cyan_soft);
-        draw_hline(&mut buf, ty.round() as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.94) as i32, cyan_base);
+        draw_base_guides(&mut buf, size);
     }
 
     let adjusted = apply_adjustment(bez, adv_width, scale, ox, oy);
     let aff = Affine::new([k, 0.0, 0.0, -k, tx, ty]);
     let mask = render_bez_mask(&adjusted, aff, size, size);
-    overlay_mask(&mut buf, &mask, [0x1E, 0x2A, 0x32], 1.0);
+    blit_mask(&mut buf, &mask, 0, 0, [0x1E, 0x2A, 0x32], 1.0);
     buf
+}
+
+fn guide_metrics(size: u32) -> (f64, f64, f64) {
+    let k = (size as f64) * 0.80 / 1000.0;
+    let tx = size as f64 / 2.0 - 500.0 * k;
+    let ty = size as f64 * 0.82; // y_em = 0 -> 画布像素 ty
+    (k, tx, ty)
+}
+
+/// 画中线竖线、腰线与基线（调用方若需画两侧字身框线请先画框线再调本函数，保持交叉像素颜色与旧版一致）。
+fn draw_base_guides(buf: &mut RgbaImage, size: u32) {
+    let (k, _tx, ty) = guide_metrics(size);
+    let cyan_soft = [0xC9, 0xEE, 0xF1];
+    let cyan_base = [0x8F, 0xD6, 0xDE];
+    draw_vline(buf, (size / 2) as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.95) as i32, cyan_soft);
+    draw_hline(buf, (ty - 400.0 * k).round() as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.94) as i32, cyan_soft);
+    draw_hline(buf, ty.round() as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.94) as i32, cyan_base);
 }
 
 struct RefGlyphCache {
@@ -133,22 +149,6 @@ fn ref_cache() -> &'static RefGlyphCache {
     })
 }
 
-#[derive(Default)]
-struct OutlineToBez { bez: BezPath, cur: Point, start: Point }
-impl ttf_parser::OutlineBuilder for OutlineToBez {
-    fn move_to(&mut self, x: f32, y: f32) { let p = Point::new(x as f64, y as f64); self.bez.move_to(p); self.cur = p; self.start = p; }
-    fn line_to(&mut self, x: f32, y: f32) { let p = Point::new(x as f64, y as f64); self.bez.line_to(p); self.cur = p; }
-    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        let (c, p) = (Point::new(x1 as f64, y1 as f64), Point::new(x as f64, y as f64));
-        self.bez.quad_to(c, p); self.cur = p;
-    }
-    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        let c1 = Point::new(x1 as f64, y1 as f64); let c2 = Point::new(x2 as f64, y2 as f64); let p = Point::new(x as f64, y as f64);
-        self.bez.curve_to(c1, c2, p); self.cur = p;
-    }
-    fn close(&mut self) { self.bez.close_path(); self.cur = self.start; }
-}
-
 pub fn ref_upem() -> f64 {
     ref_cache().faces.get_or_init(|| ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).ok())
         .as_ref().map(|f| f.units_per_em() as f64).unwrap_or(1000.0)
@@ -162,9 +162,8 @@ pub fn ref_glyph_bez(ch: char) -> Option<(BezPath, Rect)> {
     let res = face.as_ref().and_then(|f| {
         let gid = f.glyph_index(ch)?;
         let bb = f.glyph_bounding_box(gid)?;
-        let mut b = OutlineToBez::default();
-        f.outline_glyph(gid, &mut b)?;
-        Some((b.bez, Rect::new(bb.x_min as f64, bb.y_min as f64, bb.x_max as f64, bb.y_max as f64)))
+        let bez = core_template::outline_glyph_bez(f, gid)?;
+        Some((bez, Rect::new(bb.x_min as f64, bb.y_min as f64, bb.x_max as f64, bb.y_max as f64)))
     });
     if let Ok(mut m) = ref_cache().map.lock() {
         m.insert(ch, res.clone());
@@ -287,8 +286,7 @@ pub fn render_typing_strip(
                 let pw = (1000.0 * scale_k).ceil() as u32 + 16;
                 let ph = (1150.0 * scale_k).ceil() as u32 + 16;
                 let base_in_patch = ph as f64 - 260.0 * scale_k - 8.0;
-                let local = map_elements(&user, &|p| Point::new(8.0 + p.x * scale_k, base_in_patch - p.y * scale_k));
-                let mask = render_bez_mask(&local, Affine::IDENTITY, pw, ph);
+                let mask = render_bez_mask(&user, Affine::new([scale_k, 0.0, 0.0, -scale_k, 8.0, base_in_patch]), pw, ph);
                 let dst_x = (x_cursor - 8.0).round() as i32;
                 let dst_y = (base_y - base_in_patch).round() as i32;
                 blit_mask(&mut buf, &mask, dst_x, dst_y, [0x1E, 0x2A, 0x32], 1.0);
@@ -297,8 +295,7 @@ pub fn render_typing_strip(
                 // 否则逗号句号的小墨点会被放大成汉字那么高。
                 if let Some((rbez, _)) = ref_glyph_bez(*ch) {
                     let s_unit = scale_k * (1000.0 / ref_upem());
-                    let local = map_elements(&rbez, &|pt| Point::new(x_cursor + pt.x * s_unit, base_y - pt.y * s_unit));
-                    let mask = render_bez_mask(&local, Affine::IDENTITY, w, h);
+                    let mask = render_bez_mask(&rbez, Affine::new([s_unit, 0.0, 0.0, -s_unit, x_cursor, base_y]), w, h);
                     overlay_mask(&mut buf, &mask, [0xB0, 0xBD, 0xB7], 0.9);
                 }
             }
@@ -317,20 +314,6 @@ fn pair_kern_delta(kerning: &std::collections::BTreeMap<(char, char), i16>, prev
     kerning.get(&(pc, cur.0)).copied().unwrap_or(0)
 }
 
-fn map_elements(src: &BezPath, f: &impl Fn(Point) -> Point) -> BezPath {
-    let mut out = BezPath::new();
-    for el in src.elements() {
-        match *el {
-            PathEl::MoveTo(p) => out.move_to(f(p)),
-            PathEl::LineTo(p) => out.line_to(f(p)),
-            PathEl::QuadTo(c, p) => out.quad_to(f(c), f(p)),
-            PathEl::CurveTo(c1, c2, p) => out.curve_to(f(c1), f(c2), f(p)),
-            PathEl::ClosePath => out.close_path(),
-        }
-    }
-    out
-}
-
 /// 软件图标（1024×1024 PNG 内嵌进二进制，未打包成 .app 直接 cargo run 也能在界面里显示）。
 pub fn app_icon_image() -> Arc<RenderImage> {
     static ICON: OnceLock<Arc<RenderImage>> = OnceLock::new();
@@ -342,14 +325,11 @@ pub fn app_icon_image() -> Arc<RenderImage> {
 }
 
 /// 按提示字体取某字的轮廓与其 upem；本地字体缺该字时回退内置霞鹜文楷（与 PDF 逐字回退规则一致）。
-pub fn prompt_font_glyph_for(data: Option<&core_template::PromptFontData>, ch: char) -> Option<(BezPath, f64)> {
-    if let Some(d) = data {
-        if let Ok(face) = ttf_parser::Face::parse(&d.bytes, d.index) {
-            if let Some(gid) = face.glyph_index(ch).filter(|g| g.0 != 0) {
-                let mut b = OutlineToBez::default();
-                if face.outline_glyph(gid, &mut b).is_some() {
-                    return Some((b.bez, face.units_per_em() as f64));
-                }
+pub fn prompt_font_glyph_for(custom_face: Option<&ttf_parser::Face<'_>>, ch: char) -> Option<(BezPath, f64)> {
+    if let Some(face) = custom_face {
+        if let Some(gid) = face.glyph_index(ch).filter(|g| g.0 != 0) {
+            if let Some(bez) = core_template::outline_glyph_bez(face, gid) {
+                return Some((bez, face.units_per_em() as f64));
             }
         }
     }
@@ -360,19 +340,13 @@ pub fn prompt_font_glyph_for(data: Option<&core_template::PromptFontData>, ch: c
 /// 把底图和笔迹墨层分开，落墨显影动画只需对墨层图片调透明度，不每帧重画光栅。
 pub fn paper_guide_canvas(size: u32) -> RgbaImage {
     let mut buf = RgbaImage::from_pixel(size, size, Rgba([255, 255, 255, 255]));
-    let k = (size as f64) * 0.80 / 1000.0;
-    let tx = size as f64 / 2.0 - 500.0 * k;
-    let ty = size as f64 * 0.82;
-    let cyan_soft = [0xC9, 0xEE, 0xF1];
+    let (k, tx, _ty) = guide_metrics(size);
     let cyan_box = [0xE6, 0xF4, 0xF5];
-    let cyan_base = [0x8F, 0xD6, 0xDE];
     let top_px = (size as f64 * 0.06) as i32;
     let bot_px = (size as f64 * 0.95) as i32;
     draw_vline(&mut buf, tx.round() as i32, top_px, bot_px, cyan_box);
     draw_vline(&mut buf, (tx + 1000.0 * k).round() as i32, top_px, bot_px, cyan_box);
-    draw_vline(&mut buf, (size / 2) as i32, top_px, bot_px, cyan_soft);
-    draw_hline(&mut buf, (ty - 400.0 * k).round() as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.94) as i32, cyan_soft);
-    draw_hline(&mut buf, ty.round() as i32, (size as f64 * 0.06) as i32, (size as f64 * 0.94) as i32, cyan_base);
+    draw_base_guides(&mut buf, size);
     buf
 }
 
@@ -392,18 +366,18 @@ pub fn render_photo_comparison(preview_bez: &BezPath, adv: u16) -> RgbaImage {
     let draw_ref = |buf: &mut RgbaImage, ch: char, slot_left: f64| {
         if let Some((rbez, _)) = ref_glyph_bez(ch) {
             let s = k * (1000.0 / ref_upem());
-            let local = map_elements(&rbez, &|pt| Point::new(pt.x * s, base_y - pt.y * s));
-            let bb = local.bounding_box();
+            let mut scaled = rbez.clone();
+            scaled.apply_affine(Affine::new([s, 0.0, 0.0, -s, 0.0, base_y]));
+            let bb = scaled.bounding_box();
             let shift = (slot_left + slot_ref / 2.0) - (bb.x0 + bb.x1) / 2.0;
-            let centered = map_elements(&local, &|p| Point::new(p.x + shift, p.y));
-            let mask = render_bez_mask(&centered, Affine::IDENTITY, w, h);
+            scaled.apply_affine(Affine::translate((shift, 0.0)));
+            let mask = render_bez_mask(&scaled, Affine::IDENTITY, w, h);
             blit_mask(buf, &mask, 0, 0, [0x7B, 0x8D, 0x85], 0.85);
         }
     };
     draw_ref(&mut buf, '山', pad);
     let mid_left = pad + slot_ref + gap;
-    let mid_bez = map_elements(preview_bez, &|p| Point::new(mid_left + p.x * k, base_y - p.y * k));
-    let mask = render_bez_mask(&mid_bez, Affine::IDENTITY, w, h);
+    let mask = render_bez_mask(preview_bez, Affine::new([k, 0.0, 0.0, -k, mid_left, base_y]), w, h);
     blit_mask(&mut buf, &mask, 0, 0, [0x1E, 0x2A, 0x32], 1.0);
     draw_ref(&mut buf, '河', mid_left + slot_mid + gap);
     buf

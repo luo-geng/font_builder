@@ -56,33 +56,31 @@ fn analysis_to_batch(a: PdfAnalysis) -> PendingBatch {
     PendingBatch { source_name: a.source_name, source_sha256: a.source_sha256, pages }
 }
 
+fn failed_batch(source_name: String, summary_text: String) -> PendingBatch {
+    PendingBatch {
+        source_name,
+        source_sha256: String::new(),
+        pages: vec![PendingPage {
+            pdf_page_index: 0, included: false, preview: None, ok: None,
+            summary_text,
+        }],
+    }
+}
+
 fn analyze_files_sync(project: &Arc<Project>, paths: &[PathBuf]) -> Vec<PendingBatch> {
-    paths.iter().filter_map(|p| {
+    paths.iter().map(|p| {
         let bytes = match std::fs::read(p) {
             Ok(b) => b,
             Err(e) => {
-                return Some(PendingBatch {
-                    source_name: p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-                    source_sha256: String::new(),
-                    pages: vec![PendingPage {
-                        pdf_page_index: 0, included: false, preview: None, ok: None,
-                        summary_text: format!("读取文件失败：{e}"),
-                    }],
-                });
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                return failed_batch(name, format!("读取文件失败：{e}"));
             }
         };
         let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "扫描件.pdf".into());
-        let out = match analyze_pdf_bytes(&bytes, &name, project, 300.0) {
+        match analyze_pdf_bytes(&bytes, &name, project, 300.0) {
             Ok(analysis) => analysis_to_batch(analysis),
-            Err(e) => PendingBatch {
-                source_name: name, source_sha256: String::new(),
-                pages: vec![PendingPage {
-                    pdf_page_index: 0, included: false, preview: None, ok: None,
-                    summary_text: format!("PDF 无法解析：{e}"),
-                }],
-            },
-        };
-        Some(out)
+            Err(e) => failed_batch(name, format!("PDF 无法解析：{e}")),
+        }
     }).collect()
 }
 
@@ -100,43 +98,37 @@ impl StudioApp {
 
     pub fn pick_project_save_dir(&mut self, cx: &mut Context<Self>) {
         if self.busy { return; }
-        let me = cx.entity();
-        cx.spawn(async move |_weak, acx: &mut AsyncApp| {
-            let opts = PathPromptOptions {
+        self.prompt_pick_paths(
+            PathPromptOptions {
                 files: false, directories: true, multiple: false,
                 prompt: Some("选择字体项目保存位置".into()),
-            };
-            let rx = acx.update(|app| app.prompt_for_paths(opts));
-            if let Ok(Ok(Some(paths))) = rx.await {
+            },
+            |this, paths, cx| {
                 if let Some(first) = paths.into_iter().next() {
-                    me.update(acx, |this, cx| {
-                        this.save_dir = first;
-                        cx.notify();
-                    });
+                    this.save_dir = first;
+                    cx.notify();
                 }
-            }
-        }).detach();
+            },
+            cx,
+        );
     }
 
     pub fn open_project_dialog(&mut self, cx: &mut Context<Self>) {
         if self.busy { return; }
-        let me = cx.entity();
-        cx.spawn(async move |_weak, acx: &mut AsyncApp| {
-            let opts = PathPromptOptions {
+        self.prompt_pick_paths(
+            PathPromptOptions {
                 files: false, directories: true, multiple: false,
                 prompt: Some("选择手写字体项目文件夹".into()),
-            };
-            let rx = acx.update(|app| app.prompt_for_paths(opts));
-            if let Ok(Ok(Some(paths))) = rx.await {
+            },
+            |this, paths, cx| {
                 if let Some(first) = paths.into_iter().next() {
-                    me.update(acx, |this, cx| {
-                        if let Err(e) = this.open_project_at(&first, cx) {
-                            this.set_status(format!("打开失败：{e}"), true, cx);
-                        }
-                    });
+                    if let Err(e) = this.open_project_at(&first, cx) {
+                        this.set_status(format!("打开失败：{e}"), true, cx);
+                    }
                 }
-            }
-        }).detach();
+            },
+            cx,
+        );
     }
 
     pub fn start_generate_chars(&mut self, chars: Vec<char>, preset_id: &str, cx: &mut Context<Self>) {
@@ -183,17 +175,14 @@ impl StudioApp {
             self.set_status("请先创建或打开字体项目，再导入扫描件。", true, cx);
             return;
         }
-        let me = cx.entity();
-        cx.spawn(async move |_weak, acx: &mut AsyncApp| {
-            let opts = PathPromptOptions {
+        self.prompt_pick_paths(
+            PathPromptOptions {
                 files: true, directories: false, multiple: true,
                 prompt: Some("选择扫描好的字帖 PDF（可多选）".into()),
-            };
-            let rx = acx.update(|app| app.prompt_for_paths(opts));
-            if let Ok(Ok(Some(paths))) = rx.await {
-                me.update(acx, |this, cx| this.start_import_paths(paths, cx));
-            }
-        }).detach();
+            },
+            |this, paths, cx| this.start_import_paths(paths, cx),
+            cx,
+        );
     }
 
     pub fn start_import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -205,9 +194,7 @@ impl StudioApp {
             self.set_status("请先创建或打开字体项目，再导入扫描件或照片。", true, cx);
             return;
         };
-        let is_img = |p: &PathBuf| p.extension().map(|e| {
-            matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "heic")
-        }).unwrap_or(false);
+        let is_img = crate::logic::is_image_ext;
         let pdf_paths: Vec<PathBuf> = paths.iter().filter(|p| {            p.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case("pdf")).unwrap_or(false)
         }).cloned().collect();
         if pdf_paths.is_empty() {
@@ -245,27 +232,23 @@ impl StudioApp {
         // 把用户勾选保留的页按来源 PDF 摘要分组取出，剩余未确认页继续留在列表里
         let mut grouped: BTreeMap<String, Vec<PageOk>> = BTreeMap::new();
         let mut remaining_batches = Vec::new();
-        for mut batch in std::mem::take(&mut self.import_batches).into_iter() {
-            let mut kept_pages = Vec::new();
-            for page in batch.pages.drain(..) {
-                if page.included {
-                    if let Some(ok) = page.ok {
-                        grouped.entry(batch.source_sha256.clone()).or_default().push(ok);
-                    }
-                } else {
-                    kept_pages.push(page);
+        for batch in std::mem::take(&mut self.import_batches) {
+            let (selected, kept): (Vec<_>, Vec<_>) = batch.pages.into_iter().partition(|p| p.included);
+            for page in selected {
+                if let Some(ok) = page.ok {
+                    grouped.entry(batch.source_sha256.clone()).or_default().push(ok);
                 }
             }
-            batch.pages = kept_pages;
-            if !batch.pages.is_empty() { remaining_batches.push(batch); }
+            if !kept.is_empty() {
+                remaining_batches.push(PendingBatch { pages: kept, ..batch });
+            }
         }
+        self.import_batches = remaining_batches;
 
         if grouped.is_empty() {
-            self.import_batches = remaining_batches;
             self.set_status("没有勾选了可入库的有效页面。", false, cx);
             return;
         }
-        self.import_batches = remaining_batches;
 
         self.spawn_bg(
             "正在矢量化笔迹并写入字形库……",

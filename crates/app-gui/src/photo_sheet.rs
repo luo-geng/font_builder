@@ -12,7 +12,7 @@ use std::time::Duration;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 
 use core_model::{ConflictPolicy, ImportItem, codepoint_key, sha256_hex};
 use kurbo::{BezPath, Shape};
@@ -25,8 +25,11 @@ use crate::studio::StudioApp;
 use crate::theme::{CINNABAR, INK, MUTED, RULE, SHEET};
 use crate::ui_parts::{muted_text, outline_btn, page_title, primary_btn, section_title};
 
-fn one_slider(v: &SliderValue) -> f32 {
-    match v { SliderValue::Single(x) => *x, SliderValue::Range(a, _) => *a }
+/// 输入框文本 trim 后恰好是 1 个字符则返回它（不判断可写性，供「保留当前输入」与「校验可写字」两种场景共用）。
+fn input_single_char(s: &str) -> Option<char> {
+    let mut it = s.trim().chars();
+    let c = it.next()?;
+    if it.next().is_none() { Some(c) } else { None }
 }
 
 pub struct PendingPhotoData {
@@ -51,13 +54,6 @@ pub struct PhotoSheet {
     pub compare_cache: Option<(String, Arc<RenderImage>)>,
     pub error: Option<String>,
     pub _subs: Vec<Subscription>,
-}
-
-fn is_image_ext(p: &std::path::Path) -> bool {
-    p.extension().map(|e| {
-        matches!(e.to_string_lossy().to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "heic")
-    }).unwrap_or(false)
 }
 
 impl StudioApp {
@@ -98,14 +94,7 @@ impl StudioApp {
             return;
         }
         // 若校样面板已打开（换照片 / 再粘贴一张），保留用户已经输入的字符
-        let keep_char = preset_char.or_else(|| {
-            self.photo_sheet.as_ref().and_then(|s| {
-                let v = s.char_input.read(cx).value().to_string();
-                let mut it = v.trim().chars();
-                let c = it.next()?;
-                if it.next().is_none() { Some(c) } else { None }
-            })
-        });
+        let keep_char = preset_char.or_else(|| self.sheet_input_char(cx));
         self.photo_sheet = None;
         self.spawn_bg(
             "正在提取照片中的笔迹……",
@@ -174,20 +163,23 @@ impl StudioApp {
     }
 
     fn sheet_sliders(&self, cx: &App) -> (u16, i16, i16, f32) {
+        use crate::studio::slider_single;
         let Some(s) = &self.photo_sheet else { return (1000, 0, 0, 1.0) };
-        let adv = one_slider(&s.s_adv.read(cx).value()).round().clamp(50.0, 1500.0) as u16;
-        let ox = one_slider(&s.s_offx.read(cx).value()).round().clamp(-500.0, 500.0) as i16;
-        let oy = one_slider(&s.s_offy.read(cx).value()).round().clamp(-500.0, 500.0) as i16;
-        let sc = one_slider(&s.s_scale.read(cx).value()).clamp(0.2, 3.0);
+        let adv = slider_single(&s.s_adv.read(cx).value()).round().clamp(50.0, 1500.0) as u16;
+        let ox = slider_single(&s.s_offx.read(cx).value()).round().clamp(-500.0, 500.0) as i16;
+        let oy = slider_single(&s.s_offy.read(cx).value()).round().clamp(-500.0, 500.0) as i16;
+        let sc = slider_single(&s.s_scale.read(cx).value()).clamp(0.2, 3.0);
         (adv, ox, oy, sc)
     }
 
-    fn current_char_opt(&self, cx: &App) -> Option<char> {
+    /// 读取面板输入框里恰好 1 个字符（不过滤类别；不额外分配 String）。
+    fn sheet_input_char(&self, cx: &App) -> Option<char> {
         let s = self.photo_sheet.as_ref()?;
-        let txt = s.char_input.read(cx).value().to_string();
-        let mut it = txt.trim().chars();
-        let c = it.next()?;
-        if it.next().is_some() || c.is_control() || !core_template::is_writable_char(c) { None } else { Some(c) }
+        input_single_char(&s.char_input.read(cx).value())
+    }
+
+    fn current_char_opt(&self, cx: &App) -> Option<char> {
+        self.sheet_input_char(cx).filter(|c| !c.is_control() && core_template::is_writable_char(*c))
     }
 
     /// 把滑块刻度同步为当前字符的推荐值（仅改变刻度显示；预览与提交不依赖这次同步是否已执行）。
@@ -227,25 +219,19 @@ impl StudioApp {
             self.set_status("请先点左侧「起名字」创建或打开字体项目，再拍照补字。", true, cx);
             return;
         }
-        let keep = preset_char.or_else(|| self.photo_sheet.as_ref().and_then(|s| {
-            let v = s.char_input.read(cx).value().to_string();
-            let mut it = v.trim().chars();
-            let c = it.next()?;
-            if it.next().is_none() { Some(c) } else { None }
-        }));
-        let me = cx.entity();
-        cx.spawn(async move |_weak, acx: &mut AsyncApp| {
-            let opts = PathPromptOptions {
+        let keep = preset_char.or_else(|| self.sheet_input_char(cx));
+        self.prompt_pick_paths(
+            PathPromptOptions {
                 files: true, directories: false, multiple: false,
                 prompt: Some("选择你写的这个字的清晰照片（JPG / PNG）".into()),
-            };
-            let rx = acx.update(|app| app.prompt_for_paths(opts));
-            if let Ok(Ok(Some(paths))) = rx.await {
+            },
+            move |this, paths, cx| {
                 if let Some(first) = paths.into_iter().next() {
-                    me.update(acx, |this, cx| this.start_photo_sheet_from_file(first, keep, cx));
+                    this.start_photo_sheet_from_file(first, keep, cx);
                 }
-            }
-        }).detach();
+            },
+            cx,
+        );
     }
 
     pub fn paste_photo_into_sheet(&mut self, cx: &mut Context<Self>) {
@@ -261,7 +247,7 @@ impl StudioApp {
                     return;
                 }
                 ClipboardEntry::ExternalPaths(paths) => {
-                    if let Some(first) = paths.paths().iter().find(|p| is_image_ext(p)) {
+                    if let Some(first) = paths.paths().iter().find(|p| crate::logic::is_image_ext(p)) {
                         self.start_photo_sheet_from_file(first.clone(), None, cx);
                         return;
                     }
@@ -275,20 +261,18 @@ impl StudioApp {
     pub fn commit_photo_sheet(&mut self, cx: &mut Context<Self>) {
         if self.busy { return; }
         let Some(sheet) = &self.photo_sheet else { return };
-        let txt = sheet.char_input.read(cx).value().trim().to_string();
-        let mut it = txt.chars();
-        let Some(ch) = it.next() else {
-            if let Some(s) = &mut self.photo_sheet { s.error = Some("先填一下你写的是什么字（1 个字符）。".into()); }
+        let raw_trimmed = sheet.char_input.read(cx).value().trim().to_string();
+        let ch_opt = input_single_char(&raw_trimmed).filter(|c| !c.is_control() && core_template::is_writable_char(*c));
+        let Some(ch) = ch_opt else {
+            let msg = if raw_trimmed.is_empty() {
+                "先填一下你写的是什么字（1 个字符）。"
+            } else {
+                "一次只能收 1 个可手写的字符（例如「猫」、「A」、「，」）；空格不用手写。"
+            };
+            if let Some(s) = &mut self.photo_sheet { s.error = Some(msg.into()); }
             cx.notify();
             return;
         };
-        if it.next().is_some() || ch.is_control() || !core_template::is_writable_char(ch) {
-            if let Some(s) = &mut self.photo_sheet {
-                s.error = Some("一次只能收 1 个可手写的字符（例如「猫」、「A」、「，」）；空格不用手写。".into());
-            }
-            cx.notify();
-            return;
-        }
 
         let Some(project) = self.project.clone() else { return };
         // 现场用与预览完全相同的函数算出最终轮廓，确保「你看到的就是存进去的」（不受输入框是否发过事件影响）
@@ -297,19 +281,18 @@ impl StudioApp {
         let (e_scale, e_ox, e_oy) = existing.map(|e| (e.scale, e.offset_x, e.offset_y)).unwrap_or((1.0, 0, 0));
         // 抵消 entry 已有的共享 scale/offset 微调（若新条目则 e_scale=1,e_ox=e_oy=0，M 即单位矩阵），
         // 使 compile_ttf 对存盘 SVG 施加 entry 参数后精确还原 final_bez，同时旧候选参数分毫不动。
-        let s = e_scale.clamp(0.2, 3.0) as f64;
-        let e_tx = (1.0 - s) * (adv as f64) / 2.0 + e_ox as f64;
-        let m = kurbo::Affine::new([s, 0.0, 0.0, s, e_tx, e_oy as f64]);
+        let m = core_font::adjustment_affine(adv, e_scale, e_ox, e_oy);
         let mut stored_bez = final_bez.clone();
         stored_bez.apply_affine(m.inverse());
         let svg = core_vector::write_glyph_svg(&stored_bez, core_vector::SVG_BASELINE_Y);
         let sha = sheet.source_sha256.clone();
         let had_before = existing.map(|e| e.candidates.len()).unwrap_or(0);
         let old_ratio = {
-            let done = self.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
+            let done = crate::logic::done_char_count(&self.glyphs);
             let target = self.target_chars.len();
             if target > 0 { done as f32 / target as f32 } else { 0.0 }
         };
+        let page_id = format!("IMG-{:04X}", ch as u32);
 
         self.spawn_bg(
             &format!("正在把「{ch}」收进字库……"),
@@ -319,7 +302,7 @@ impl StudioApp {
                         ch,
                         svg,
                         source_pdf_sha256: sha.clone(),
-                        page_id: format!("IMG-{:04X}", ch as u32),
+                        page_id: page_id.clone(),
                         preset_id: "photo_sheet".into(),
                         default_advance: adv,
                     }],
@@ -329,7 +312,7 @@ impl StudioApp {
                 let glyphs = project.load_glyphs()?;
                 let entry = glyphs.get(&codepoint_key(ch)).ok_or("入库后未找到该字符条目")?;
                 let cand = entry.candidates.iter()
-                    .find(|c| c.source_pdf_sha256 == sha && c.page_id == format!("IMG-{:04X}", ch as u32))
+                    .find(|c| c.source_pdf_sha256 == sha && c.page_id == page_id)
                     .ok_or("未找到刚入库的候选")?;
                 // 用户拍板：显示新写法，同时保留旧候选可随时切回
                 project.set_active_candidate(ch, &cand.id)?;
@@ -341,7 +324,7 @@ impl StudioApp {
                     this.photo_sheet = None;
                     this.refresh_from_project();
                     let target = this.target_chars.len();
-                    let new_done = this.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
+                    let new_done = crate::logic::done_char_count(&this.glyphs);
                     let new_ratio = if target > 0 { new_done as f32 / target as f32 } else { 0.0 };
                     this.progress_anim = Some((old_ratio, new_ratio));
                     this.just_added_char = Some(ch);
@@ -477,7 +460,7 @@ impl StudioApp {
             .w(px(868.)).bg(rgb(SHEET)).rounded_md().p(px(22.)).border_1().border_color(rgb(RULE))
             .flex().flex_col().gap_3()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
-                if let Some(p) = paths.paths().iter().find(|p| is_image_ext(p)) {
+                if let Some(p) = paths.paths().iter().find(|p| crate::logic::is_image_ext(p)) {
                     this.start_photo_sheet_from_file(p.clone(), None, cx);
                 }
             }))

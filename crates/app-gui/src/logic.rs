@@ -41,6 +41,19 @@ pub fn char_is_done(glyphs: &std::collections::BTreeMap<String, core_model::Glyp
     glyphs.get(&codepoint_key(ch)).and_then(|e| e.active_candidate()).is_some()
 }
 
+/// 已写好（有可用选用候选）的字数：空占位条目不计算在内。
+pub fn done_char_count(glyphs: &std::collections::BTreeMap<String, core_model::GlyphEntry>) -> usize {
+    glyphs.values().filter(|e| e.active_candidate().is_some()).count()
+}
+
+/// 支持的常见图片扩展名（拖入识别、照片入口过滤统一口径）。
+pub fn is_image_ext(p: &Path) -> bool {
+    p.extension().map(|e| {
+        matches!(e.to_string_lossy().to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "heic")
+    }).unwrap_or(false)
+}
+
 pub fn is_cjk_ideograph(ch: char) -> bool {
     let u = ch as u32;
     (0x4E00..=0x9FFF).contains(&u) || (0x20000..=0x3FFFD).contains(&u)
@@ -64,7 +77,7 @@ pub fn target_chars_from_map(map: &TemplateMap) -> Vec<char> {
     let mut entries: Vec<_> = map.values().collect();
     entries.sort_by_key(|e| e.page_index);
     for e in entries {
-        let mut cells = e.cells.clone();
+        let mut cells: Vec<_> = e.cells.iter().collect();
         cells.sort_by_key(|c| (c.row, c.col));
         for c in &cells {
             if let Some(ch) = c.ch() {
@@ -151,19 +164,14 @@ pub fn safe_dir_name(s: &str) -> String {
 
 /// 导出项目当前所有选用字形为 TTF 字节流（后台线程执行）。
 pub fn export_font_bytes(project: &Project) -> Result<(Vec<u8>, usize), String> {
-    let glyphs: Vec<GlyphInput> = collect_project_glyphs(project)?
-        .into_iter()
-        .map(|(ch, outline, e)| GlyphInput {
-            ch, outline, advance_width: e.advance_width,
-            offset_x: e.offset_x, offset_y: e.offset_y, scale: e.scale,
-        }).collect();
+    let glyphs: Vec<GlyphInput> = collect_project_glyphs(project)?;
     if glyphs.is_empty() {
         return Err("字库里还没有完成的手写字，请先导入扫描件或替换图片。".into());
     }
     let count = glyphs.iter().filter(|g| g.outline.is_some()).count();
     // 加载项目 Kerning 表（关闭或未设置时传空表）
     let kd = project.load_kerning()?;
-    let km = if kd.enabled { kd.effective_char_pairs() } else { std::collections::BTreeMap::new() };
+    let km = kd.active_char_pairs();
     let bytes = compile_ttf(&FontMetricsInput {
         family_en: project.meta.family_en.clone(),
         family_zh: project.meta.family_zh.clone(),

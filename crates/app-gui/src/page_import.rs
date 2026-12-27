@@ -1,6 +1,5 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use gpui_kit::component::button::{Button, ButtonVariants};
 
 use core_model::ConflictPolicy;
 
@@ -110,23 +109,12 @@ impl StudioApp {
                 .child(list);
         }
 
-        let keep_btn = if self.policy == ConflictPolicy::KeepAsCandidate {
-            Button::new("policy-keep").primary().label("留作新写法，我自己挑（推荐）")
-        } else {
-            Button::new("policy-keep").outline().label("留作新写法，我自己挑（推荐）")
-        }.on_click(cx.listener(|this, _, _, cx| { this.policy = ConflictPolicy::KeepAsCandidate; cx.notify(); }));
-
-        let over_btn = if self.policy == ConflictPolicy::Overwrite {
-            Button::new("policy-overwrite").primary().label("用这次写的覆盖")
-        } else {
-            Button::new("policy-overwrite").outline().label("用这次写的覆盖")
-        }.on_click(cx.listener(|this, _, _, cx| { this.policy = ConflictPolicy::Overwrite; cx.notify(); }));
-
-        let skip_btn = if self.policy == ConflictPolicy::Skip {
-            Button::new("policy-skip").primary().label("这次重复的不要")
-        } else {
-            Button::new("policy-skip").outline().label("这次重复的不要")
-        }.on_click(cx.listener(|this, _, _, cx| { this.policy = ConflictPolicy::Skip; cx.notify(); }));
+        let keep_btn = toggle_btn("policy-keep", "留作新写法，我自己挑（推荐）", false, self.policy == ConflictPolicy::KeepAsCandidate)
+            .on_click(cx.listener(|this, _, _, cx| { this.policy = ConflictPolicy::KeepAsCandidate; cx.notify(); }));
+        let over_btn = toggle_btn("policy-overwrite", "用这次写的覆盖", false, self.policy == ConflictPolicy::Overwrite)
+            .on_click(cx.listener(|this, _, _, cx| { this.policy = ConflictPolicy::Overwrite; cx.notify(); }));
+        let skip_btn = toggle_btn("policy-skip", "这次重复的不要", false, self.policy == ConflictPolicy::Skip)
+            .on_click(cx.listener(|this, _, _, cx| { this.policy = ConflictPolicy::Skip; cx.notify(); }));
 
         let bottom = div().w_full().bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p_4()
             .child(

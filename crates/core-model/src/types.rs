@@ -94,9 +94,6 @@ impl GlyphEntry {
         self.candidates.iter().find(|c| c.id == self.active_id)
     }
 
-    pub fn is_fullwidth_style(&self, ch: char) -> bool {
-        is_cjk_or_fullwidth(ch)
-    }
 }
 
 /// 判断字符是否属于排版上默认全角（advance = UPM）的字符。
@@ -110,7 +107,6 @@ pub fn is_cjk_or_fullwidth(ch: char) -> bool {
     (0x2E80..=0x9FFF).contains(&u)
         || (0xAC00..=0xD7AF).contains(&u)
         || (0xF900..=0xFAFF).contains(&u)
-        || (0x3000..=0x303F).contains(&u)
         || (0xFF00..=0xFF60).contains(&u)
         || (0xFFE0..=0xFFE6).contains(&u)
         || (0x20000..=0x3FFFD).contains(&u)
@@ -125,5 +121,19 @@ pub enum ConflictPolicy {
     Skip,
 }
 
-/// 项目根目录下的 glyphs.json：以 `U+XXXX` 为键映射到字形条目。
-pub type GlyphsIndex = BTreeMap<String, GlyphEntry>;
+/// 半角字左右标准边距（font units，1000 upm）。
+pub const HALF_GLYPH_LSB: f64 = 45.0;
+
+/// 字符未设置自定义字宽时的默认经验字宽：全角 1000、半角 500。
+pub fn default_advance_fallback(ch: char) -> u16 {
+    if is_cjk_or_fullwidth(ch) { 1000 } else { 500 }
+}
+
+/// 按墨迹实际宽度推导的自然字宽：全角固定 1000，半角为墨迹宽 + 左右各 45 边距（钳在 50..1500）。
+pub fn natural_advance_for_ink(ch: char, ink_width: f64) -> u16 {
+    if is_cjk_or_fullwidth(ch) {
+        1000
+    } else {
+        (ink_width + 2.0 * HALF_GLYPH_LSB).round().clamp(50.0, 1500.0) as u16
+    }
+}

@@ -64,7 +64,7 @@ impl StudioApp {
                 );
         } else {
             let proj = self.project.as_ref().unwrap();
-            let done = self.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
+            let done = crate::logic::done_char_count(&self.glyphs);
             let target = self.target_chars.len();
             let info = format!(
                 "中文名称：{}\n英文名称：{}\n项目位置：{}\n已写好 {} 个字{}",
@@ -198,12 +198,10 @@ impl StudioApp {
                 .child(muted_text("3. 浅青两横一竖参考线在彩色/灰度扫描下会自动消失，不参与定位；扫描选 300–600 DPI 彩色或灰度，别用 1-bit 黑白，笔别用红/橙/粉色。")),
             );
 
-        let proj8 = self.project.as_ref().map(|p| p.meta.proj8()).unwrap_or_else(|| "demo0001".to_string());
-        let _ = &proj8;
         let pf_key = self.project.as_ref().map(|p| format!("{}:{:?}:{}", p.meta.prompt_font_path.clone().unwrap_or_default(), p.meta.prompt_font_index, p.meta.prompt_font_label.clone().unwrap_or_default())).unwrap_or_default();
         let sample_chars = crate::logic::schematic_sample_chars(&chars);
         let key = format!("{}|{}|{}|{}", preset.id, pf_key, sample_chars.iter().collect::<String>(), chars.len());
-        if self.print_schematic_cache.as_ref().map(|(k, _)| k != &key).unwrap_or(true) {
+        if !self.print_schematic_cache.as_ref().is_some_and(|(k, _)| k == &key) {
             // 只在示意图参数变化时读一次字体文件算轮廓（不常驻大字体字节、不每帧重画）
             let font_data = self.project.as_ref().and_then(|p| {
                 p.meta.prompt_font_path.as_ref().and_then(|path| {

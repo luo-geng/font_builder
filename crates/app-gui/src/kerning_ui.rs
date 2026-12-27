@@ -62,15 +62,12 @@ impl StudioApp {
         };
         let start_root = proj.root.clone();
         // 主线程只做轻量过滤和元数据快照：先过滤掉所有汉字/非目标标点，绝不在这里读盘解析几千个 SVG
-        let mut meta: Vec<(char, std::path::PathBuf, u16, i16, i16, f32)> = Vec::new();
+        let mut meta: Vec<(std::path::PathBuf, GlyphInput)> = Vec::new();
         for (key, entry) in &self.glyphs {
             let Some(ch) = core_model::parse_codepoint_key(key) else { continue };
             if !core_font::is_kern_candidate_char(ch) { continue; }
             let Some(cand) = entry.active_candidate() else { continue };
-            meta.push((
-                ch, proj.root.join(&cand.svg_path),
-                entry.advance_width, entry.offset_x, entry.offset_y, entry.scale,
-            ));
+            meta.push((proj.root.join(&cand.svg_path), GlyphInput::from_entry(ch, None, entry)));
         }
         if meta.is_empty() {
             self.set_status("字库里还没有可参与间距估算的英文或标点，请先导入字帖或拍照补字。", true, cx);
@@ -81,11 +78,12 @@ impl StudioApp {
             "正在按你的笔迹估算英文间距…",
             move || {
                 let mut inputs: Vec<GlyphInput> = Vec::new();
-                for (ch, path, adv, ox, oy, sc) in meta {
+                for (path, mut g) in meta {
                     let Ok(svg) = std::fs::read_to_string(&path) else { continue };
                     let Ok(bez) = core_vector::svg_to_bez(&svg) else { continue };
                     if bez.elements().is_empty() { continue; }
-                    inputs.push(GlyphInput { ch, outline: Some(bez), advance_width: adv, offset_x: ox, offset_y: oy, scale: sc });
+                    g.outline = Some(bez);
+                    inputs.push(g);
                 }
                 core_font::auto_kern_pairs(&inputs)
             },
@@ -159,7 +157,7 @@ impl StudioApp {
                 format!("{l}{r}：当前 {:+}（{src}）", v)
             })
             .unwrap_or_else(|| "左右各填 1 个字符".to_string());
-        let rows = self.kerning.effective_display_rows();
+        let rows = self.kerning.effective_display_rows(120);
         let left_e = self.kerning_left_input.clone();
         let right_e = self.kerning_right_input.clone();
 
@@ -187,7 +185,7 @@ impl StudioApp {
                 .into_any_element()
         } else {
             let mut l_box = list;
-            for (idx, (l, r, v, manual)) in rows.iter().take(120).enumerate() {
+            for (idx, (l, r, v, manual)) in rows.iter().enumerate() {
                 let (l, r) = (*l, *r);
                 let label = format!("「{l}{r}」 {:+}（{}）", v, if *manual { "手动" } else { "自动" });
                 l_box = l_box.child(

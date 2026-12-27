@@ -7,14 +7,14 @@ pub mod preset;
 pub mod prompt_font;
 
 pub use charset::{
-    ascii_punctuation_set, ascii_set, dedupe_writable, digits_set, hanzi_level1, hanzi_level1_all,
-    is_writable_char, paginate_chars, zh_punctuation_set,
+    ascii_set, dedupe_writable, hanzi_level1, hanzi_level1_all, is_writable_char, paginate_chars,
+    zh_punctuation_set,
 };
 pub use ids::{decode_qr_payload, encode_qr_payload, next_page_id};
 pub use pdf::{GeneratedBatch, PROMPT_FONT_TTF, build_template_pdf_bytes, generate_template_pdf};
 pub use prompt_font::{
     LocalFontItem, PromptFontData, list_system_cjk_fonts, load_prompt_font_data,
-    local_font_from_file, system_default_cjk_font,
+    local_font_from_file, outline_glyph_bez, system_default_cjk_font,
 };
 
 pub use preset::{all_presets, get_preset, CellToEm, Preset};

@@ -12,6 +12,11 @@ pub fn outline_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, dis
     Button::new(id).outline().label(label).disabled(disabled)
 }
 
+/// 二态切换按钮：选中态实心、未选中描边（导航、筛选、冲突策略、候选「第 N 次」共用）。
+pub fn toggle_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, disabled: bool, active: bool) -> Button {
+    if active { primary_btn(id, label, disabled) } else { outline_btn(id, label, disabled) }
+}
+
 pub fn page_title(text: &str) -> Div {
     div().text_size(px(22.)).text_color(rgb(INK)).font_weight(FontWeight::SEMIBOLD).child(text.to_string())
 }

@@ -74,11 +74,13 @@ pub fn label_components_4(w: u32, h: u32, fg: &[bool]) -> (Vec<Component>, Vec<u
     (comps, labels)
 }
 
-/// 去除面积小于 min_area 的小连通域噪点，返回新的二值图（255=墨，0=白）与清理后剩余墨点数。
-pub fn despeckle_mask(mask: &image::GrayImage, min_area: u32) -> (image::GrayImage, usize) {
+/// 原地去除面积小于 min_area 的小连通域噪点（255=墨，0=白），返回清理后剩余墨点数。
+/// 直接覆写原掩码，不再额外分配第二张同尺寸灰度图。
+pub fn despeckle_in_place(mask: &mut image::GrayImage, min_area: u32) -> usize {
     let (w, h) = mask.dimensions();
-    let fg: Vec<bool> = mask.pixels().map(|p| p.0[0] > 0).collect();
+    let fg: Vec<bool> = mask.as_raw().iter().map(|&v| v > 0).collect();
     let (comps, labels) = label_components_4(w, h, &fg);
+    drop(fg);
     let mut keep = vec![false; comps.len() + 1];
     let mut kept_count = 0usize;
     for (i, c) in comps.iter().enumerate() {
@@ -87,11 +89,8 @@ pub fn despeckle_mask(mask: &image::GrayImage, min_area: u32) -> (image::GrayIma
             kept_count += c.area as usize;
         }
     }
-    let mut out = image::GrayImage::new(w, h);
-    for (idx, px) in out.pixels_mut().enumerate() {
-        if keep[labels[idx] as usize] {
-            px.0[0] = 255;
-        }
+    for (px, &lbl) in mask.as_mut().iter_mut().zip(labels.iter()) {
+        *px = if keep[lbl as usize] { 255 } else { 0 };
     }
-    (out, kept_count)
+    kept_count
 }

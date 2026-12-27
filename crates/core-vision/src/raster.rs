@@ -25,16 +25,53 @@ impl RenderedPage {
     }
 
     pub fn to_gray_image(&self) -> image::GrayImage {
-        let mut g = image::GrayImage::new(self.width, self.height);
-        for (i, px) in g.pixels_mut().enumerate() {
-            let r = self.rgb[i * 3] as u32;
-            let gc = self.rgb[i * 3 + 1] as u32;
-            let b = self.rgb[i * 3 + 2] as u32;
-            // Rec.601 亮度近似（整数移位避免逐像素浮点开销）
-            px.0[0] = ((299 * r + 587 * gc + 114 * b) / 1000) as u8;
-        }
-        g
+        rgb_bytes_to_gray(self.width, self.height, &self.rgb)
     }
+}
+
+/// Rec.601 整数加权亮度转换（零额外 RGB 拷贝，直接读紧密 RGB 字节）。
+pub(crate) fn rgb_bytes_to_gray(w: u32, h: u32, rgb: &[u8]) -> image::GrayImage {
+    let mut g = image::GrayImage::new(w, h);
+    for (i, px) in g.as_mut().iter_mut().enumerate() {
+        let r = rgb[i * 3] as u32;
+        let gc = rgb[i * 3 + 1] as u32;
+        let b = rgb[i * 3 + 2] as u32;
+        *px = ((299 * r + 587 * gc + 114 * b) / 1000) as u8;
+    }
+    g
+}
+
+fn rgba_to_rgb(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, RasterError> {
+    if rgba.len() != (w as usize) * (h as usize) * 4 {
+        return Err(RasterError::BadBuffer);
+    }
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in rgba.chunks_exact(4) {
+        // 背景已填白，premultiplied 在白底上 alpha=255 或已预乘背景色，直接取前三通道
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    Ok(rgb)
+}
+
+/// 在任意 worker 线程内独立光栅化单页（`RenderCache` 含 Rc 非 Send，必须在当前线程内创建与使用）。
+pub(crate) fn render_hayro_page(
+    page: &hayro::hayro_syntax::page::Page<'_>,
+    scale: f32,
+) -> Result<RenderedPage, RasterError> {
+    let cache = RenderCache::new();
+    let pm = render(
+        page,
+        &cache,
+        &InterpreterSettings::default(),
+        &RenderSettings::default(),
+        &PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE },
+    );
+    let w = pm.width() as u32;
+    let h = pm.height() as u32;
+    let rgb = rgba_to_rgb(w, h, pm.data_as_u8_slice())?;
+    Ok(RenderedPage { width: w, height: h, rgb })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -84,17 +121,7 @@ impl PdfRasterizer for HayroRasterizer {
             );
             let w = pm.width() as u32;
             let h = pm.height() as u32;
-            let rgba = pm.data_as_u8_slice();
-            if rgba.len() != (w as usize) * (h as usize) * 4 {
-                return Err(RasterError::BadBuffer);
-            }
-            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-            for px in rgba.chunks_exact(4) {
-                // 背景已填白，premultiplied 在白底上 alpha=255 或已预乘背景色，直接取前三通道
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
+            let rgb = rgba_to_rgb(w, h, pm.data_as_u8_slice())?;
             out.push(RenderedPage { width: w, height: h, rgb });
         }
         Ok(out)

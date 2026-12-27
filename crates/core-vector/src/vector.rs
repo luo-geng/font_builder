@@ -2,11 +2,11 @@ use image::GrayImage;
 use kurbo::{Affine, BezPath, Shape};
 use visioncortex::{BinaryImage, PathSimplifyMode};
 
-use core_model::is_cjk_or_fullwidth;
+use core_model::{HALF_GLYPH_LSB, default_advance_fallback, is_cjk_or_fullwidth, natural_advance_for_ink};
 use core_template::{CellToEm, get_preset};
 
 use crate::contours::{SubPath, from_compound, orient_nonzero, subpaths_to_bez, write_glyph_svg};
-use crate::params::params_for_preset;
+use crate::params::{VectorParams, params_for_preset};
 use crate::svg_io::SVG_BASELINE_Y;
 
 #[derive(Debug, thiserror::Error)]
@@ -45,17 +45,16 @@ pub fn vectorize_cell(
         return Err(VectorError::EmptyInput);
     }
     let map = CellToEm::for_cell(&preset, row, col);
-    vectorize_with_map(ink_mask, ch, preset_id, &map)
+    let subpaths = trace_clean_subpaths(ink_mask, &params_for_preset(preset_id), &map);
+    finish_cell_subpaths(subpaths, ch)
 }
 
-fn vectorize_with_map(
+fn trace_clean_subpaths(
     ink_mask: &GrayImage,
-    ch: char,
-    preset_id: &str,
+    params: &VectorParams,
     map: &CellToEm,
-) -> Result<VectorizedGlyph, VectorError> {
+) -> Vec<SubPath> {
     let (w, h) = ink_mask.dimensions();
-    let params = params_for_preset(preset_id);
     let mut bin = BinaryImage::new_w_h(w as usize, h as usize);
     for y in 0..h {
         for x in 0..w {
@@ -82,17 +81,41 @@ fn vectorize_with_map(
         );
         subpaths.extend(from_compound(&cp, map));
     }
-
-    finish_subpaths(subpaths, ch)
+    orient_nonzero(&mut subpaths);
+    subpaths.retain(|sp| sp.segs.len() >= 2);
+    subpaths
 }
 
-pub fn default_advance_fallback(ch: char) -> u16 {
-    if ch == ' ' { 500 } else if is_cjk_or_fullwidth(ch) { 1000 } else { 500 }
+fn finish_cell_subpaths(mut subpaths: Vec<SubPath>, ch: char) -> Result<VectorizedGlyph, VectorError> {
+    if subpaths.is_empty() {
+        return Ok(VectorizedGlyph {
+            bez_path: BezPath::new(), svg: String::new(),
+            advance_width: default_advance_fallback(ch), non_empty: false,
+        });
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    for sp in &subpaths {
+        for p in sp.sample_polyline() {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+        }
+    }
+
+    if !is_cjk_or_fullwidth(ch) {
+        let dx = HALF_GLYPH_LSB - min_x;
+        for sp in &mut subpaths { sp.translate(dx, 0.0); }
+    }
+    let advance_width = natural_advance_for_ink(ch, max_x - min_x);
+    let bez = subpaths_to_bez(&subpaths);
+    let svg = write_glyph_svg(&bez, SVG_BASELINE_Y);
+    Ok(VectorizedGlyph { bez_path: bez, svg, advance_width, non_empty: true })
 }
 
 /// 单字拍照导入的第一步：把方形二值墨迹图映射到中性字身坐标。
 /// 固定映射：正方形宽 = 1000 单位、墨迹中心在 (500, 0)，等比缩放绝不拉伸纵横比；
-/// 传 '中' 只是复用内部「全角居中、不做半角左移」的收尾规则，不读取也不猜测照片内容。
+/// 只做轮廓清理与环绕方向校正，不做按字符类别的横向左移（不猜测照片内容）。
 pub fn vectorize_photo_mask(ink_mask: &GrayImage) -> Result<VectorizedGlyph, VectorError> {
     let (w, h) = ink_mask.dimensions();
     if w == 0 || w != h {
@@ -100,7 +123,15 @@ pub fn vectorize_photo_mask(ink_mask: &GrayImage) -> Result<VectorizedGlyph, Vec
     }
     let s = w as f64;
     let map = CellToEm { scale: 1000.0 / s, inner_side_px: s, baseline_v_px: s * 0.5 };
-    vectorize_with_map(ink_mask, '中', "patch_a4", &map)
+    let subpaths = trace_clean_subpaths(ink_mask, &params_for_preset("patch_a4"), &map);
+    if subpaths.is_empty() {
+        return Ok(VectorizedGlyph {
+            bez_path: BezPath::new(), svg: String::new(), advance_width: 1000, non_empty: false,
+        });
+    }
+    let bez = subpaths_to_bez(&subpaths);
+    let svg = write_glyph_svg(&bez, SVG_BASELINE_Y);
+    Ok(VectorizedGlyph { bez_path: bez, svg, advance_width: 1000, non_empty: true })
 }
 
 /// 单字拍照导入的第二步：根据【用户在界面上明确输入的字符】把中性基准轮廓摆放到合适字身位置，
@@ -113,8 +144,9 @@ pub fn photo_initial_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
     if w <= 0.0 || h <= 0.0 {
         return (neutral_bez.clone(), default_advance_fallback(ch));
     }
-    let is_zh_punct = matches!(ch as u32, 0x3000..=0x303F | 0xFF01..=0xFF65) || matches!(ch, '\u{2014}' | '\u{2026}' | '\u{2018}'..='\u{201D}' | '\u{00B7}');
-    let cjk_ideograph_like = is_cjk_or_fullwidth(ch) && !is_zh_punct;
+    // 仅用于「是否按汉字 760 字高落位」的标点排除；全角字宽仍由 is_cjk_or_fullwidth 决定
+    let is_zh_punct_for_height = matches!(ch as u32, 0x3000..=0x303F | 0xFF01..=0xFF65) || matches!(ch, '\u{2014}' | '\u{2026}' | '\u{2018}'..='\u{201D}' | '\u{00B7}');
+    let cjk_ideograph_like = is_cjk_or_fullwidth(ch) && !is_zh_punct_for_height;
     let (target_h, y_bottom): (f64, f64) = if cjk_ideograph_like {
         (760.0, 0.0)
     } else if matches!(ch, '，' | ',' | '、') {
@@ -161,46 +193,10 @@ pub fn photo_initial_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
         let cx = (bb.min_x() + bb.max_x()) / 2.0;
         (1000u16, 500.0 - cx * s)
     } else {
-        let lsb = 45.0;
-        let adv = (w * s + 2.0 * lsb).round().clamp(50.0, 1500.0) as u16;
-        (adv, lsb - bb.min_x() * s)
+        (natural_advance_for_ink(ch, w * s), HALF_GLYPH_LSB - bb.min_x() * s)
     };
     let ty = y_bottom - bb.min_y() * s;
     let mut placed = neutral_bez.clone();
     placed.apply_affine(Affine::new([s, 0.0, 0.0, s, tx, ty]));
     (placed, adv)
-}
-
-fn finish_subpaths(mut subpaths: Vec<SubPath>, ch: char) -> Result<VectorizedGlyph, VectorError> {
-    orient_nonzero(&mut subpaths);
-    subpaths.retain(|sp| sp.segs.len() >= 2);
-    if subpaths.is_empty() {
-        return Ok(VectorizedGlyph {
-            bez_path: BezPath::new(), svg: String::new(),
-            advance_width: default_advance_fallback(ch), non_empty: false,
-        });
-    }
-
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    for sp in &subpaths {
-        for p in sp.sample_polyline() {
-            min_x = min_x.min(p.x);
-            max_x = max_x.max(p.x);
-        }
-    }
-
-    let advance_width: u16;
-    if is_cjk_or_fullwidth(ch) {
-        advance_width = 1000;
-    } else {
-        let lsb = 45.0;
-        let dx = lsb - min_x;
-        for sp in &mut subpaths { sp.translate(dx, 0.0); }
-        advance_width = ((max_x - min_x) + 2.0 * lsb).round().clamp(50.0, 1500.0) as u16;
-    }
-
-    let bez = subpaths_to_bez(&subpaths);
-    let svg = write_glyph_svg(&bez, SVG_BASELINE_Y);
-    Ok(VectorizedGlyph { bez_path: bez, svg, advance_width, non_empty: true })
 }

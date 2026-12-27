@@ -44,7 +44,7 @@
 - **页 ID 与 QR**：`page_id` 形如 `H1-20261226-<proj4>-<seq3>`；QR 编码 `HF1|<proj8>|<page_id>`。导入先比对 `proj8` 与当前项目 `project_id` 前缀（不符判为其他项目的纸拒绝合并），`template_map.json` 找不到 `page_id` 明确报错不猜测。
 - **追加不覆盖**：`template_map.json` 已有 `page_id` 永不改删；补字生成新 `page_id`。
 - **原子持久化**：JSON 写入统一「写同目录带进程内原子序号的 `.tmp` → 旧文件复制 `.bak` → `rename` 原子替换」；`glyphs.json` 所有读-改-写入口（`merge_glyphs`/`ensure_space_glyph`/`set_active_candidate`/`update_adjustment`）必须在 `GLYPHS_WRITE_LOCK` 内串行。
-- **扫描方向自校正与内存上限**：纸放颠倒/侧放（90°/180°/270°）时依次旋转源页尝试定位，只在**页脚邻域**（`cx_mm∈[16,76]`、`cy_mm∈[245,295]`）解出合法 `HF1` QR 才认定正立并切格，找不到明确报错拒绝；多页分析用最多 4 线程的有界 rayon 池按值消费 `RenderedPage` 逐页早释放 RGB 缓冲。
+- **扫描方向自校正与内存上限**：纸放颠倒/侧放（90°/180°/270°）时依次旋转源页尝试定位，只在**页脚邻域**（`cx_mm∈[16,76]`、`cy_mm∈[245,295]`）解出合法 `HF1` QR 才认定正立并切格，找不到明确报错拒绝；多页分析在最多 4 线程的共享 rayon 池内逐页并行光栅化并当场按值分析，单页 RGB 用完即释放不跨页累积；默认 KeepAsCandidate / Skip 策略在矢量化前按单调规则预筛跳过注定判重的格子（Overwrite 会清旧候选属非单调，不预筛）。
 - **项目目录结构**：
   ```text
   <project>/
@@ -61,7 +61,7 @@
   - 扫描导入默认 **Keep as Candidate**（可选 Overwrite / Skip），不默认覆盖用户成果。
   - 拍照补字收进：合并新候选后 `set_active_candidate` **立即显示新写法**，旧候选完整保留可切回。
   - 每个候选记 `source_pdf_sha256` 与 `page_id`；同源重复导入自动跳过。`advance_width/offset_x/offset_y/scale` 是**字符级共享参数**：拍照存 `placed_bez` 原始 SVG、校样滑块写 `update_adjustment`（已有 entry 的非默认 `scale/offset` 用逆仿射抵消保持旧候选与 TTF 一致），切换 `active_id` 保留这些参数。
-  - **Kerning 存储规则**：独立存 `kerning.json`（绝不塞进以 `"U+XXXX"` 为键的 `glyphs.json`），key 用 `"U+XXXX U+XXXX"` 单空格分隔（禁逗号分隔防英文逗号本身入对歧义）；`auto` 与 `manual` 两层，`manual` 覆盖 `auto`（含 `manual=0` 明确归零），重算推荐只刷新 `auto` 不冲手动值；`enabled=false` 时不生效。老项目无 `kerning.json` 时 `load_kerning` 返回 `Ok(默认空表)` 且不主动写文件；文件损坏先回退 `.bak`，主备皆坏返回 `Err` 防覆盖备份。界面改 Kerning 走原子副本 `save_kerning` 成功后才更新内存 `self.kerning` 并递增 `kerning_rev`。
+  - **Kerning 存储规则**：独立存 `kerning.json`（绝不塞进以 `"U+XXXX"` 为键的 `glyphs.json`），key 用 `"U+XXXX U+XXXX"` 单空格分隔（禁逗号分隔防英文逗号本身入对歧义）；`auto` 与 `manual` 两层，`manual` 覆盖 `auto`（含 `manual=0` 明确归零），重算推荐只刷新 `auto` 不冲手动值；`enabled=false` 时不生效。老项目无 `kerning.json` 时 `load_kerning` 返回 `Ok(默认空表)` 且不主动写文件；文件损坏先回退 `.bak`，主备皆坏返回 `Err` 防覆盖备份。界面改 Kerning 走原子副本 `save_kerning` 成功后才更新内存 `self.kerning` 并递增 `kerning_rev`；预览与导出取生效表统一调 `KerningData::active_char_pairs()`（内含 `enabled` 判断）。
 
 ## 5. TTF 编译硬性规则
 
@@ -76,11 +76,11 @@
 
 ## 6. 工作区 Crate 划分
 
-- `core-model`：schema、原子 IO、`template_map` 追加、`glyphs.json` 合并去重、`kerning.json` 存取（无重算法依赖）。
-- `core-template`：预设几何、字表、页 ID/QR、`prompt_font` 本机字体读取、PDF 生成（轮廓矢量 + 逐字回退）。
+- `core-model`：schema、原子 IO、`template_map` 追加、`glyphs.json` 合并去重、`kerning.json` 存取、字宽/全角判定规则（`is_cjk_or_fullwidth`/`default_advance_fallback`/`natural_advance_for_ink`）（无重算法依赖）。
+- `core-template`：预设几何、字表、页 ID/QR、`prompt_font` 本机字体读取与 `outline_glyph_bez`（唯一 ttf-parser→kurbo 轮廓桥接）、PDF 生成（轮廓矢量 + 逐字回退）。
 - `core-vision`：`hayro` 光栅化、四角定位与单应 warp、`rqrr`、R 通道二值化去噪、切格、单图二值化。
 - `core-vector`：visioncortex 轮廓 → 固定映射（扫描）或中性映射 + `photo_initial_layout`（拍照）→ SVG / `BezPath`。
-- `core-font`：路径转二次 → `write-fonts` 组装 TTF（`gpos.rs` 组 GPOS）、`kerning.rs` 自动 Kerning 估算、动态字宽、`apply_adjustment`（预览与编译共用的变换函数）。
+- `core-font`：路径转二次 → `write-fonts` 组装 TTF（`gpos.rs` 组 GPOS）、`kerning.rs` 自动 Kerning 估算、动态字宽、`apply_adjustment` 与 `adjustment_affine`（预览/编译/校样逆补偿共用矩阵来源）、`collect_project_glyphs`（rayon 并行读 SVG 直接产出 `GlyphInput`）。
 - `app-gui`：`gpui-kit = "=1.1.0"` 桌面应用（`photo_sheet.rs` 校样面板、`prompt_font_ui.rs` 提示字体选择面板、`kerning_ui.rs` 字偶距面板、`lru.rs` `LruMap` 有界淘汰缓存）。
 
 ## 7. UI 视觉规范（写 UI 前重读）

@@ -14,7 +14,7 @@ use core_template::{
 
 use crate::studio::StudioApp;
 use crate::theme::{INK, PINE, RULE, SHEET, SOFT_PINE_BG};
-use crate::ui_parts::{muted_text, outline_btn, page_title, primary_btn, section_title};
+use crate::ui_parts::{muted_text, outline_btn, page_title, section_title, toggle_btn};
 
 pub struct PromptFontPicker {
     pub fonts: Vec<LocalFontItem>,
@@ -158,11 +158,7 @@ impl StudioApp {
             }
         }
 
-        let builtin_btn = if cur_path.is_none() {
-            primary_btn("btn-pfont-builtin", "霞鹜文楷（内置楷体）", false)
-        } else {
-            outline_btn("btn-pfont-builtin", "霞鹜文楷（内置楷体）", false)
-        };
+        let builtin_btn = toggle_btn("btn-pfont-builtin", "霞鹜文楷（内置楷体）", false, cur_path.is_none());
 
         let card = div()
             .w(px(700.)).bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p(px(22.))
