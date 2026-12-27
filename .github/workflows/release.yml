@@ -142,13 +142,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - name: 下载所有平台安装包
         uses: actions/download-artifact@v4
         with:
           path: release-files
       - name: 创建 GitHub Release 并附上安装包
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" --generate-notes release-files/*/* || \
-          gh release upload "${GITHUB_REF_NAME}" release-files/*/* --clobber
+          set -e
+          ls -lh release-files/*/*
+          # create 与 upload 分开写并显式传 --repo：失败时直接暴露真实错误，不落入 upload 掩盖根因
+          if ! gh release view "${GITHUB_REF_NAME}" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --generate-notes --title "${GITHUB_REF_NAME}" --repo "$REPO"
+          fi
+          gh release upload "${GITHUB_REF_NAME}" release-files/*/* --clobber --repo "$REPO"
