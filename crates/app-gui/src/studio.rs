@@ -148,7 +148,7 @@ impl StudioApp {
             target_chars: Vec::new(),
             glyphs_rev: 0,
             step: Step::Name,
-            preset_id: "pen_a4".to_string(),
+            preset_id: core_template::PEN_A4_ID.to_string(),
             policy: ConflictPolicy::KeepAsCandidate,
             filter: Filter::All,
             selected_char: None,
@@ -252,7 +252,7 @@ impl StudioApp {
         self.attach_project(p)?;
         let text: String = initial_chars.into_iter().collect();
         self.set_chars_text(text, window, cx);
-        self.preset_id = "pen_a4".to_string();
+        self.preset_id = core_template::PEN_A4_ID.to_string();
         self.step = Step::Print;
         self.status = Some(("项目已建好。确认右侧字帖纸样后，点「生成字帖 PDF」打印出来。".into(), false));
         cx.notify();

@@ -63,16 +63,21 @@ pub const BOX_BORDER_MM: f64 = 0.35;
 /// 基础线距方格顶边的比例（用户坐在格子里的基线位置）。
 pub const BASELINE_FRAC_IN_BOX: f64 = 0.76;
 
+/// 预设 ID 字符串常量（`Preset::id` 与 JSON `preset_id` 字段值共用同一来源）。
+pub const PEN_A4_ID: &str = "pen_a4";
+pub const BRUSH_A4_ID: &str = "brush_a4";
+pub const PATCH_A4_ID: &str = "patch_a4";
+
 pub const PEN_A4: Preset = Preset {
-    id: "pen_a4", code: "H1", label_zh: "硬笔格", cols: 8, rows: 9,
+    id: PEN_A4_ID, code: "H1", label_zh: "硬笔格", cols: 8, rows: 9,
     header_h_mm: 6.0, row_gap_mm: 3.0, col_gap_mm: 2.8, prompt_em_mm: 4.6,
 };
 pub const BRUSH_A4: Preset = Preset {
-    id: "brush_a4", code: "B1", label_zh: "毛笔格", cols: 4, rows: 5,
+    id: BRUSH_A4_ID, code: "B1", label_zh: "毛笔格", cols: 4, rows: 5,
     header_h_mm: 8.0, row_gap_mm: 3.5, col_gap_mm: 3.2, prompt_em_mm: 6.0,
 };
 pub const PATCH_A4: Preset = Preset {
-    id: "patch_a4", code: "P1", label_zh: "补字格", cols: 5, rows: 6,
+    id: PATCH_A4_ID, code: "P1", label_zh: "补字格", cols: 5, rows: 6,
     header_h_mm: 7.0, row_gap_mm: 3.2, col_gap_mm: 3.0, prompt_em_mm: 5.0,
 };
 

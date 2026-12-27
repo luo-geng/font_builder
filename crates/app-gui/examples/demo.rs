@@ -13,7 +13,7 @@ use core_model::{ConflictPolicy, Project};
 use core_template::{PROMPT_FONT_TTF, generate_template_pdf, get_preset};
 use core_vector::render_bez_mask;
 use core_vision::test_support::wrap_rgb_pages_as_pdf;
-use core_vision::{HayroRasterizer, PageOutcome, PdfRasterizer, analyze_pdf_bytes, commit_pages};
+use core_vision::{HayroRasterizer, PageOutcome, analyze_pdf_bytes, commit_pages};
 use gpui_kit::{Bounds, Entity, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px, size};
 use kurbo::{Affine, BezPath, PathEl, Point};
 

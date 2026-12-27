@@ -123,7 +123,7 @@ pub fn vectorize_photo_mask(ink_mask: &GrayImage) -> Result<VectorizedGlyph, Vec
     }
     let s = w as f64;
     let map = CellToEm { scale: 1000.0 / s, inner_side_px: s, baseline_v_px: s * 0.5 };
-    let subpaths = trace_clean_subpaths(ink_mask, &params_for_preset("patch_a4"), &map);
+    let subpaths = trace_clean_subpaths(ink_mask, &params_for_preset(core_template::PATCH_A4_ID), &map);
     if subpaths.is_empty() {
         return Ok(VectorizedGlyph {
             bez_path: BezPath::new(), svg: String::new(), advance_width: 1000, non_empty: false,

@@ -4,7 +4,7 @@ use core_model::{TemplateCell, TemplateEntry};
 use core_template::{
     PromptFontData, build_template_pdf_bytes, get_preset, list_system_cjk_fonts,
 };
-use core_vision::{HayroRasterizer, PdfRasterizer};
+use core_vision::{HayroRasterizer};
 
 fn prompt_dark_px(preset: &core_template::Preset, cell_row: u16, cell_col: u16, rgb: &[u8], w: u32, h: u32) -> usize {
     let b = preset.box_rect_mm(cell_row, cell_col);

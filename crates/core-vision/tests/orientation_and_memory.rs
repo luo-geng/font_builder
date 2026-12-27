@@ -4,7 +4,7 @@ use core_model::{TemplateCell, TemplateEntry};
 use core_template::preset::A4_W_MM;
 use core_template::{build_template_pdf_bytes, get_preset};
 use core_vision::test_support::wrap_rgb_pages_as_pdf;
-use core_vision::{HayroRasterizer, PageOutcome, PdfRasterizer, analyze_pdf_bytes};
+use core_vision::{HayroRasterizer, PageOutcome, analyze_pdf_bytes};
 use image::{Rgb, RgbImage};
 
 fn fill_rect(img: &mut RgbImage, x0: u32, y0: u32, w: u32, h: u32) {

@@ -9,7 +9,7 @@ use core_template::{
 };
 use core_vector::render_bez_mask;
 use core_vision::test_support::wrap_rgb_pages_as_pdf;
-use core_vision::{HayroRasterizer, PageOutcome, PdfRasterizer, analyze_pdf_bytes, commit_pages};
+use core_vision::{HayroRasterizer, PageOutcome, analyze_pdf_bytes, commit_pages};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect};
 use ttf_parser::Face;
 

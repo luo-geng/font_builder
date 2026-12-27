@@ -138,7 +138,7 @@ fn draw_base_guides(buf: &mut RgbaImage, size: u32) {
 
 struct RefGlyphCache {
     faces: OnceLock<Option<ttf_parser::Face<'static>>>,
-    map: std::sync::Mutex<std::collections::HashMap<char, Option<(BezPath, Rect)>>>,
+    map: std::sync::Mutex<std::collections::HashMap<char, Option<(Arc<BezPath>, Rect)>>>,
 }
 
 fn ref_cache() -> &'static RefGlyphCache {
@@ -154,7 +154,7 @@ pub fn ref_upem() -> f64 {
         .as_ref().map(|f| f.units_per_em() as f64).unwrap_or(1000.0)
 }
 
-pub fn ref_glyph_bez(ch: char) -> Option<(BezPath, Rect)> {
+pub fn ref_glyph_bez(ch: char) -> Option<(Arc<BezPath>, Rect)> {
     if let Some(hit) = ref_cache().map.lock().ok().and_then(|m| m.get(&ch).cloned()) {
         return hit;
     }
@@ -163,7 +163,7 @@ pub fn ref_glyph_bez(ch: char) -> Option<(BezPath, Rect)> {
         let gid = f.glyph_index(ch)?;
         let bb = f.glyph_bounding_box(gid)?;
         let bez = core_template::outline_glyph_bez(f, gid)?;
-        Some((bez, Rect::new(bb.x_min as f64, bb.y_min as f64, bb.x_max as f64, bb.y_max as f64)))
+        Some((Arc::new(bez), Rect::new(bb.x_min as f64, bb.y_min as f64, bb.x_max as f64, bb.y_max as f64)))
     });
     if let Ok(mut m) = ref_cache().map.lock() {
         m.insert(ch, res.clone());
@@ -333,7 +333,7 @@ pub fn prompt_font_glyph_for(custom_face: Option<&ttf_parser::Face<'_>>, ch: cha
             }
         }
     }
-    ref_glyph_bez(ch).map(|(b, _)| (b, ref_upem()))
+    ref_glyph_bez(ch).map(|(b, _)| (b.as_ref().clone(), ref_upem()))
 }
 
 /// 校样稿纸的静态底图（纸白 + 浅青基线/腰线/字身参考框），与 render_hand_glyph_paper 坐标完全一致。
@@ -366,7 +366,7 @@ pub fn render_photo_comparison(preview_bez: &BezPath, adv: u16) -> RgbaImage {
     let draw_ref = |buf: &mut RgbaImage, ch: char, slot_left: f64| {
         if let Some((rbez, _)) = ref_glyph_bez(ch) {
             let s = k * (1000.0 / ref_upem());
-            let mut scaled = rbez.clone();
+            let mut scaled = rbez.as_ref().clone();
             scaled.apply_affine(Affine::new([s, 0.0, 0.0, -s, 0.0, base_y]));
             let bb = scaled.bounding_box();
             let shift = (slot_left + slot_ref / 2.0) - (bb.x0 + bb.x1) / 2.0;

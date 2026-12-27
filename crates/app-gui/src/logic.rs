@@ -228,7 +228,7 @@ mod tests {
         let cand = core_model::Candidate {
             id: "c1".into(), svg_path: "g/1.svg".into(),
             source_pdf_sha256: "s".into(), page_id: "p".into(),
-            preset_id: "pen_a4".into(), imported_at: "2026".into(),
+            preset_id: core_template::PEN_A4_ID.into(), imported_at: "2026".into(),
         };
         let mut glyphs = std::collections::BTreeMap::new();
         // 「是」已经在本地字库里写过；「也」只有占位空候选不算写过

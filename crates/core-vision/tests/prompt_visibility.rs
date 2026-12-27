@@ -2,7 +2,7 @@ use std::process::Command;
 
 use core_model::{TemplateCell, TemplateEntry};
 use core_template::{build_template_pdf_bytes, get_preset};
-use core_vision::{HayroRasterizer, PdfRasterizer};
+use core_vision::{HayroRasterizer};
 
 /// 提示字必须在真实第三方阅读器引擎（Poppler）中也清晰可见，不允许字体 tag 报错。
 /// 防止只测 hayro 内部渲染器而漏掉外部阅读器兼容性问题。

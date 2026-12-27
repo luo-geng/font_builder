@@ -84,20 +84,15 @@ pub enum RasterError {
     BadBuffer,
 }
 
-/// PDF 光栅化抽象：默认纯 Rust `hayro` 实现，不依赖用户安装 poppler/pdfium。
-pub trait PdfRasterizer {
-    fn render_pages(&self, pdf_bytes: &[u8], dpi: f32) -> Result<Vec<RenderedPage>, RasterError>;
-}
-
+/// 纯 Rust `hayro` 光栅化器，不依赖用户安装 poppler/pdfium。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HayroRasterizer;
 
 impl HayroRasterizer {
     pub fn new() -> Self { Self }
-}
 
-impl PdfRasterizer for HayroRasterizer {
-    fn render_pages(&self, pdf_bytes: &[u8], dpi: f32) -> Result<Vec<RenderedPage>, RasterError> {
+    /// 把整份 PDF 逐页光栅化为 RGB（主要供测试与对照工具使用；导入主流程在共享池内逐页渲染并即时分析，见 `analyze_pdf_bytes`）。
+    pub fn render_pages(&self, pdf_bytes: &[u8], dpi: f32) -> Result<Vec<RenderedPage>, RasterError> {
         let pdf = Pdf::new(pdf_bytes.to_vec()).map_err(|e| RasterError::PdfParse(format!("{e:?}")))?;
         let pages = pdf.pages();
         if pages.is_empty() {

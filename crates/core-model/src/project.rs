@@ -6,6 +6,15 @@ static GLYPHS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn glyphs_write_lock() -> std::sync::MutexGuard<'static, ()> {
     GLYPHS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+// template_map.json 同样可能在后台生成字帖时被并发「读-改-写」，用独立的 Monitor 锁串行化（不与 glyphs 锁嵌套，避免锁顺序耦合）
+static TEMPLATE_MAP_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// 项目目录内固定文件名/相对路径的唯一来源：保证 open/load/save 各处读写的是同一个文件
+const PROJECT_META_FILE: &str = "project.json";
+const GLYPHS_FILE: &str = "glyphs.json";
+const KERNING_FILE: &str = "kerning.json";
+const TEMPLATE_MAP_FILE: &str = "templates/template_map.json";
 use crate::timefmt::now_stamp;
 use crate::types::{
     Candidate, ConflictPolicy, GlyphEntry, ProjectMeta, TemplateMap, codepoint_key,
@@ -44,7 +53,7 @@ pub struct MergeStats {
 impl Project {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, String> {
         let root = root.as_ref().to_path_buf();
-        let meta: ProjectMeta = read_json(&root.join("project.json"))?;
+        let meta: ProjectMeta = read_json(&root.join(PROJECT_META_FILE))?;
         Ok(Self { root, meta })
     }
 
@@ -55,7 +64,7 @@ impl Project {
         ps_name: impl Into<String>,
     ) -> Result<Self, String> {
         let root = root.as_ref().to_path_buf();
-        if root.join("project.json").exists() {
+        if root.join(PROJECT_META_FILE).exists() {
             return Err(format!("目录下已存在项目文件：{}", root.display()));
         }
         fs::create_dir_all(root.join("templates")).map_err(|e| e.to_string())?;
@@ -80,21 +89,21 @@ impl Project {
             prompt_font_index: 0,
             prompt_font_label: None,
         };
-        atomic_write_json(&root.join("project.json"), &meta).map_err(|e| e.to_string())?;
-        atomic_write_json(&root.join("glyphs.json"), &BTreeMap::<String, GlyphEntry>::new()).map_err(|e| e.to_string())?;
-        atomic_write_json(&root.join("templates/template_map.json"), &TemplateMap::new()).map_err(|e| e.to_string())?;
+        atomic_write_json(&root.join(PROJECT_META_FILE), &meta).map_err(|e| e.to_string())?;
+        atomic_write_json(&root.join(GLYPHS_FILE), &BTreeMap::<String, GlyphEntry>::new()).map_err(|e| e.to_string())?;
+        atomic_write_json(&root.join(TEMPLATE_MAP_FILE), &TemplateMap::new()).map_err(|e| e.to_string())?;
         Ok(Self { root, meta })
     }
 
     pub fn save_meta(&self) -> Result<(), String> {
-        atomic_write_json(&self.root.join("project.json"), &self.meta).map_err(|e| e.to_string())
+        atomic_write_json(&self.root.join(PROJECT_META_FILE), &self.meta).map_err(|e| e.to_string())
     }
 
     /// 读取项目的 Kerning 微调表：老项目主文件与备份都不存在时返回默认空表；
     /// 主文件缺失或损坏但 .bak 存在时自动回退 .bak（read_json 内置）；两者都损坏时返回 Err，绝不静默返回空表覆写备份。
     pub fn load_kerning(&self) -> Result<crate::KerningData, String> {
-        let main_p = self.root.join("kerning.json");
-        let bak_p = self.root.join("kerning.json.bak");
+        let main_p = self.root.join(KERNING_FILE);
+        let bak_p = self.root.join(format!("{KERNING_FILE}.bak"));
         if !main_p.exists() && !bak_p.exists() {
             return Ok(crate::KerningData::default());
         }
@@ -103,11 +112,11 @@ impl Project {
 
     /// 原子保存 Kerning 微调表（走项目统一的 .tmp -> .bak -> rename 流程）。
     pub fn save_kerning(&self, data: &crate::KerningData) -> Result<(), String> {
-        atomic_write_json(&self.root.join("kerning.json"), data).map_err(|e| e.to_string())
+        atomic_write_json(&self.root.join(KERNING_FILE), data).map_err(|e| e.to_string())
     }
 
     pub fn load_template_map(&self) -> Result<TemplateMap, String> {
-        read_json(&self.root.join("templates/template_map.json"))
+        read_json(&self.root.join(TEMPLATE_MAP_FILE))
     }
 
     /// 只追加新页：若任一 page_id 已存在且内容不同则整体拒绝；完全相同则幂等跳过。
@@ -116,6 +125,7 @@ impl Project {
         &self,
         entries: Vec<(String, crate::types::TemplateEntry)>,
     ) -> Result<Vec<String>, String> {
+        let _guard = TEMPLATE_MAP_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.load_template_map()?;
         for (id, entry) in &entries {
             if let Some(old) = map.get(id) {
@@ -132,17 +142,17 @@ impl Project {
             }
         }
         if !added.is_empty() {
-            atomic_write_json(&self.root.join("templates/template_map.json"), &map).map_err(|e| e.to_string())?;
+            atomic_write_json(&self.root.join(TEMPLATE_MAP_FILE), &map).map_err(|e| e.to_string())?;
         }
         Ok(added)
     }
 
     pub fn load_glyphs(&self) -> Result<BTreeMap<String, GlyphEntry>, String> {
-        read_json(&self.root.join("glyphs.json"))
+        read_json(&self.root.join(GLYPHS_FILE))
     }
 
     pub fn save_glyphs(&self, glyphs: &BTreeMap<String, GlyphEntry>) -> Result<(), String> {
-        atomic_write_json(&self.root.join("glyphs.json"), glyphs).map_err(|e| e.to_string())
+        atomic_write_json(&self.root.join(GLYPHS_FILE), glyphs).map_err(|e| e.to_string())
     }
 
     /// 增量合并一批矢量化结果。只有本次涉及的码点文件和 `glyphs.json` 会被更新。

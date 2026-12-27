@@ -43,7 +43,7 @@
 
 - **页 ID 与 QR**：`page_id` 形如 `H1-20261226-<proj4>-<seq3>`；QR 编码 `HF1|<proj8>|<page_id>`。导入先比对 `proj8` 与当前项目 `project_id` 前缀（不符判为其他项目的纸拒绝合并），`template_map.json` 找不到 `page_id` 明确报错不猜测。
 - **追加不覆盖**：`template_map.json` 已有 `page_id` 永不改删；补字生成新 `page_id`。
-- **原子持久化**：JSON 写入统一「写同目录带进程内原子序号的 `.tmp` → 旧文件复制 `.bak` → `rename` 原子替换」；`glyphs.json` 所有读-改-写入口（`merge_glyphs`/`ensure_space_glyph`/`set_active_candidate`/`update_adjustment`）必须在 `GLYPHS_WRITE_LOCK` 内串行。
+- **原子持久化**：JSON 写入统一「写同目录带进程内原子序号的 `.tmp` → 旧文件复制 `.bak` → `rename` 原子替换」；`glyphs.json` 所有读-改-写入口（`merge_glyphs`/`ensure_space_glyph`/`set_active_candidate`/`update_adjustment`）必须在 `GLYPHS_WRITE_LOCK` 内串行；`append_template_pages` 在独立的 `TEMPLATE_MAP_WRITE_LOCK` 内串行（两把锁互不嵌套）。
 - **扫描方向自校正与内存上限**：纸放颠倒/侧放（90°/180°/270°）时依次旋转源页尝试定位，只在**页脚邻域**（`cx_mm∈[16,76]`、`cy_mm∈[245,295]`）解出合法 `HF1` QR 才认定正立并切格，找不到明确报错拒绝；多页分析在最多 4 线程的共享 rayon 池内逐页并行光栅化并当场按值分析，单页 RGB 用完即释放不跨页累积；默认 KeepAsCandidate / Skip 策略在矢量化前按单调规则预筛跳过注定判重的格子（Overwrite 会清旧候选属非单调，不预筛）。
 - **项目目录结构**：
   ```text
@@ -55,7 +55,7 @@
   │   └── template_map.json  # page_id -> { project_id, preset_id, cols, rows, page_index, cells: [{row, col, codepoint}] }
   └── glyphs/U+XXXX/<cand_id>.svg   # SVG 存文件，glyphs.json 只存相对 svg_path
   ```
-  预设参数只存代码常量（`preset_id`：`pen_a4`/`brush_a4`/`patch_a4`），不维护易漂移的 `presets.json`。
+  预设参数只存代码常量（`preset_id`：`pen_a4`/`brush_a4`/`patch_a4`，代码引用统一用 `PEN_A4_ID`/`BRUSH_A4_ID`/`PATCH_A4_ID` 常量），不维护易漂移的 `presets.json`。
 - **保存位置**：默认父目录用 `dirs::document_dir()`（退 `dirs::home_dir()`）下 `手写字体工坊`，**绝不落系统临时目录**；创建前用 `logic::unique_project_dir` 预览完整路径，`StudioApp.save_dir` 为唯一字段（不留 override 兼容层）。
 - **冲突、幂等与微调归属**：
   - 扫描导入默认 **Keep as Candidate**（可选 Overwrite / Skip），不默认覆盖用户成果。

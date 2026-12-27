@@ -17,4 +17,4 @@ pub use prompt_font::{
     local_font_from_file, outline_glyph_bez, system_default_cjk_font,
 };
 
-pub use preset::{all_presets, get_preset, CellToEm, Preset};
+pub use preset::{all_presets, get_preset, BRUSH_A4_ID, CellToEm, PATCH_A4_ID, PEN_A4_ID, Preset};

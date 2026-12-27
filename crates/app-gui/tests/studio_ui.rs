@@ -5,7 +5,7 @@ use core_model::{Project, codepoint_key};
 use core_template::{PROMPT_FONT_TTF, generate_template_pdf, get_preset};
 use core_vector::render_bez_mask;
 use core_vision::test_support::wrap_rgb_pages_as_pdf;
-use core_vision::{HayroRasterizer, PdfRasterizer};
+use core_vision::{HayroRasterizer};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, TestAppContext, Window, WindowHandle, px, size};

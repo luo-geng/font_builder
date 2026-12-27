@@ -132,6 +132,7 @@ impl StudioApp {
     }
 
     pub fn start_generate_chars(&mut self, chars: Vec<char>, preset_id: &str, cx: &mut Context<Self>) {
+        if self.busy { return; }
         let Some(project) = self.project.clone() else {
             self.set_status("请先创建或打开字体项目。", true, cx);
             return;
@@ -298,7 +299,7 @@ impl StudioApp {
             self.set_status("这句话里的字都已经写进字库啦，不需要补字。", false, cx);
             return;
         }
-        self.start_generate_chars(missing, "patch_a4", cx);
+        self.start_generate_chars(missing, core_template::PATCH_A4_ID, cx);
     }
 
     pub fn pick_export_ttf(&mut self, cx: &mut Context<Self>) {

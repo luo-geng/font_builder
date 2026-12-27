@@ -16,14 +16,14 @@ pub struct VectorParams {
 /// 因此 pen 阈值 8px² 可保留句号，brush 阈值 18px² 滤飞白浮尘但仍小于句号面积。
 pub fn params_for_preset(preset_id: &str) -> VectorParams {
     match preset_id {
-        "brush_a4" => VectorParams {
+        core_template::BRUSH_A4_ID => VectorParams {
             filter_speckle: 18,
             corner_threshold_rad: 50f64.to_radians(),
             segment_length_px: 3.5,
             max_iterations: 10,
             splice_threshold_rad: 0.55,
         },
-        "patch_a4" => VectorParams {
+        core_template::PATCH_A4_ID => VectorParams {
             filter_speckle: 12,
             corner_threshold_rad: 60f64.to_radians(),
             segment_length_px: 3.0,

@@ -1,5 +1,5 @@
 use core_vision::test_support::wrap_rgb_page_as_pdf;
-use core_vision::{HayroRasterizer, PdfRasterizer, decode_qr_texts};
+use core_vision::{HayroRasterizer, decode_qr_texts};
 use core_template::{build_template_pdf_bytes, encode_qr_payload, get_preset, zh_punctuation_set};
 use core_model::{TemplateCell, TemplateEntry};
 
