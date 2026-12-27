@@ -1,6 +1,27 @@
 # 手写字体工坊（Handwriting Font Studio）
 
+<p align="left">
+  <a href="https://github.com/luo-geng/font_builder/releases/latest"><img src="https://img.shields.io/github/v/release/luo-geng/font_builder?style=for-the-badge&label=Latest%20Release&labelColor=1F4D3A&color=2E7D5B&logo=github&logoColor=white" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-1F4D3A?style=for-the-badge&labelColor=163A2B" alt="License: MIT" /></a>
+  <a href="https://github.com/luo-geng/font_builder/releases"><img src="https://img.shields.io/github/downloads/luo-geng/font_builder/total?style=for-the-badge&label=Downloads&color=2B4C3F&logo=github&logoColor=white" alt="Downloads" /></a>
+</p>
+
+<p align="left">
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows" />
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS" />
+  <img src="https://img.shields.io/badge/Linux-deb%20%2F%20rpm-E95420?style=flat-square&logo=linux&logoColor=white" alt="Linux" />
+  <img src="https://img.shields.io/badge/100%25-本地离线%20·%20零%20OCR-1F4D3A?style=flat-square" alt="100% 本地离线" />
+</p>
+
 一款 100% 本地离线、跨 Windows / macOS / Linux 的手写字体制作工具：把纸上的手写字变成可安装、可打字的 `.ttf` 字体。先写一两百个常用字（十几分钟）就能出第一款字体，之后通过补字 PDF 或单字拍照增量补字。
+
+## 界面与效果预览
+
+![软件界面：分类字库、字格锁定与右侧大小/高低/左右位置微调](assets/01软件界面.png)
+
+| 纸上手写 → 扫描 PDF | 导出 TTF 后打字排版效果 |
+| :---: | :---: |
+| ![扫描手稿：字帖四角定位块、格子基线参考线与页脚二维码](assets/02扫描手稿.png) | ![手稿打字效果：手写英文与汉字排成段落](assets/03手稿结果.png) |
 
 ## 原理介绍
 
