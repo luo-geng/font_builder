@@ -24,7 +24,7 @@ fn missing_punctuation_keeps_natural_small_size_and_baseline() {
         ('，', None, 1000u16, 0, 0, 1.0f32),
         ('。', None, 1000u16, 0, 0, 1.0f32),
     ];
-    let (img, missing) = render_typing_strip(&items, 600);
+    let (img, missing) = render_typing_strip(&items, &std::collections::BTreeMap::new(), 600);
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts");
     let _ = std::fs::create_dir_all(&dir);
     let _ = img.save(dir.join("typing_punct_fixed_test.png"));
@@ -53,4 +53,30 @@ fn missing_punctuation_keeps_natural_small_size_and_baseline() {
     let baseline = 12.0 + 820.0 * scale_k;
     assert!((c1_max_y as f64 - baseline).abs() < 28.0, "逗号应落在基线附近而非悬在半空：max_y={c1_max_y}, baseline={baseline}");
     assert!((c2_max_y as f64 - baseline).abs() < 35.0, "句号应落在基线附近而非悬在半空：max_y={c2_max_y}, baseline={baseline}");
+}
+
+/// 验证预览排版条应用 Kerning 后，目标对第二个字左移且后续字也整体左移（与 GPOS x_advance 一致）。
+#[test]
+fn typing_strip_applies_kerning_shift_to_following_glyphs() {
+    let b1 = BezierFactory::ring_like();
+    let items = vec![
+        ('T', Some(b1.clone()), 600u16, 0i16, 0i16, 1.0f32),
+        ('o', Some(b1.clone()), 600u16, 0i16, 0i16, 1.0f32),
+        ('l', Some(b1.clone()), 600u16, 0i16, 0i16, 1.0f32),
+    ];
+    let base = render_typing_strip(&items, &std::collections::BTreeMap::new(), 600).0;
+    let mut km = std::collections::BTreeMap::new();
+    km.insert(('T', 'o'), -200i16);
+    let kern = render_typing_strip(&items, &km, 600).0;
+    // 第三个字 l 所在区域在加 Kerning 后应明显左移：比较原图右侧与左移后的像素分布差异（画布宽度缩小）
+    assert!(kern.width() < base.width(), "Kerning 收紧后总排版宽度应变小: kern_w={} base_w={}", kern.width(), base.width());
+}
+
+struct BezierFactory;
+impl BezierFactory {
+    fn ring_like() -> std::sync::Arc<kurbo::BezPath> {
+        let mut b = kurbo::BezPath::new();
+        b.move_to((0.0, 0.0)); b.line_to((200.0, 0.0)); b.line_to((200.0, 700.0)); b.line_to((0.0, 700.0)); b.close_path();
+        std::sync::Arc::new(b)
+    }
 }

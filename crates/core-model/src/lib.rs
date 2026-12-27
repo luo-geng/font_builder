@@ -5,6 +5,9 @@ mod project;
 mod storage;
 mod timefmt;
 mod types;
+pub mod kerning;
+
+pub use kerning::{KERNING_MAX, KERNING_MIN, KerningData, kerning_key, parse_kerning_key};
 
 pub use project::{ImportItem, MergeStats, Project, sanitize_ps_name};
 pub use storage::{atomic_write, atomic_write_json, read_json};

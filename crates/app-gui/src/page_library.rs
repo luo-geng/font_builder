@@ -139,7 +139,7 @@ impl StudioApp {
         // 精确扣除侧栏、内边距、右侧检查器、卡片内边距与右侧缺字栏宽，保证预览图不被裁切
         let reserved = if self.selected_char.is_some() { 216.0 + 32.0 + 16.0 + 292.0 + 24.0 + 12.0 + 158.0 + 20.0 } else { 216.0 + 32.0 + 24.0 + 12.0 + 158.0 + 20.0 };
         let strip_max_w = ((vw - reserved).max(260.0)) as u32;
-        let strip_key = format!("{}|{}|{}", phrase, self.glyphs_rev, strip_max_w);
+        let strip_key = format!("{}|{}|{}|{}", phrase, self.glyphs_rev, self.kerning_rev, strip_max_w);
         if self.typing_strip_cache.as_ref().map(|(k, _, _, _)| k != &strip_key).unwrap_or(true) {
             let mut entries = Vec::new();
             for ch in phrase.chars() {
@@ -147,7 +147,7 @@ impl StudioApp {
                 let bez = self.active_bez(ch);
                 entries.push((ch, bez, adv, ox, oy, sc));
             }
-            let (img, _) = render_typing_strip(&entries, strip_max_w);
+            let (img, _) = render_typing_strip(&entries, &self.kerning_char_map(), strip_max_w);
             let (w, h) = (img.width(), img.height());
             let arc = rgba_to_render_image(img);
             self.typing_strip_cache = Some((strip_key, arc, w, h));
@@ -167,7 +167,10 @@ impl StudioApp {
             .child(
                 div().flex().items_center().gap_2()
                     .child(div().text_size(px(14.)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child("打字试试"))
-                    .child(div().flex_1().min_w(px(0.)).child(Input::new(&self.phrase_input).id("input-phrase"))),
+                    .child(div().flex_1().min_w(px(0.)).child(Input::new(&self.phrase_input).id("input-phrase")))
+                    .child(outline_btn("btn-toggle-kerning", if self.show_kerning_panel { "收起英文间距" } else { "英文间距微调" }, false)
+                        .flex_none()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_kerning_panel(cx)))),
             )
             .child(
                 div().flex().items_center().justify_between().gap_3()
@@ -180,9 +183,10 @@ impl StudioApp {
                             .child(primary_btn("btn-make-patch", "一键生成缺字补字", missing.is_empty() || self.busy || self.project.is_none())
                                 .on_click(cx.listener(|this, _, _, cx| this.make_patch_from_phrase(cx)))),
                     ),
-            );
+            )
+            .when(self.show_kerning_panel, |d| d.child(self.render_kerning_section(cx)));
 
-        let left_col = div()
+let left_col = div()
             .flex_1().min_w(px(0.)).flex().flex_col().gap_3().min_h(px(0.))
             .child(filter_info)
             .child(grid)

@@ -78,7 +78,7 @@ fn ttf_structure_cmap_names_notdef_and_hollow_counters() {
         gi('𠀀', Some(rect_path(Rect::new(100.0, 0.0, 900.0, 800.0))), 1000),
         gi(' ', None, 500),
     ];
-    let bytes = compile_ttf(&metrics(), glyphs).unwrap();
+    let bytes = compile_ttf(&metrics(), glyphs, &std::collections::BTreeMap::new()).unwrap();
     assert!(bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]), "TrueType sfnt 魔数正确");
 
     let face = Face::parse(&bytes, 0).unwrap();
@@ -126,13 +126,13 @@ fn ttf_structure_cmap_names_notdef_and_hollow_counters() {
 #[test]
 fn glyph_adjustments_apply_scale_and_offsets() {
     let base = rect_path(Rect::new(100.0, 100.0, 500.0, 500.0));
-    let g0 = compile_ttf(&metrics(), vec![gi('A', Some(base.clone()), 700)]).unwrap();
+    let g0 = compile_ttf(&metrics(), vec![gi('A', Some(base.clone()), 700)], &std::collections::BTreeMap::new()).unwrap();
     let f0 = Face::parse(&g0, 0).unwrap();
     let b0 = f0.glyph_bounding_box(f0.glyph_index('A').unwrap()).unwrap();
 
     let g1 = compile_ttf(&metrics(), vec![GlyphInput {
         ch: 'A', outline: Some(base), advance_width: 700, offset_x: 40, offset_y: -30, scale: 1.1,
-    }]).unwrap();
+    }], &std::collections::BTreeMap::new()).unwrap();
     let f1 = Face::parse(&g1, 0).unwrap();
     let b1 = f1.glyph_bounding_box(f1.glyph_index('A').unwrap()).unwrap();
 

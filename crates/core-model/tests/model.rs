@@ -147,3 +147,43 @@ fn old_project_json_without_prompt_font_fields_still_opens() {
     assert!(opened.meta.prompt_font_path.is_none());
     assert_eq!(opened.meta.prompt_font_index, 0);
 }
+
+#[test]
+fn kerning_keys_and_persistence_work_without_colliding_on_commas() {
+    use core_model::{KerningData, kerning_key, parse_kerning_key};
+
+    // 逗号、空格、弯引号作为字符时 key 都能无歧义还原
+    for (l, r) in [(',', ','), (' ', ','), ('T', '’'), ('“', 'A'), ('中', '.')] {
+        let k = kerning_key(l, r);
+        assert_eq!(parse_kerning_key(&k), Some((l, r)));
+    }
+    assert_eq!(parse_kerning_key("不是合法key"), None);
+    assert_eq!(parse_kerning_key("U+XXXX U+0041"), None);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = new_project(tmp.path());
+    // 老项目无 kerning.json 时不生成文件、返回默认空表
+    assert!(!project.root.join("kerning.json").exists());
+    let loaded0 = project.load_kerning();
+    assert!(loaded0.enabled && loaded0.auto.is_empty() && loaded0.manual.is_empty());
+    assert!(!project.root.join("kerning.json").exists(), "只读加载不应主动创建文件");
+
+    let mut d = KerningData::default();
+    d.auto.insert(kerning_key('T', 'o'), -60);
+    d.auto.insert(kerning_key('A', 'V'), -50);
+    d.manual.insert(kerning_key('T', 'o'), -20); // 手动覆盖自动
+    d.manual.insert(kerning_key('A', 'V'), 0);   // 手动归零覆盖自动非零
+    project.save_kerning(&d).unwrap();
+    assert!(project.root.join("kerning.json.bak").exists() == false, "首次写入没有旧文件可备份");
+    let loaded = project.load_kerning();
+    assert_eq!(loaded, d);
+    let eff = loaded.effective_char_pairs();
+    assert_eq!(eff.get(&('T', 'o')), Some(&-20));
+    assert!(!eff.contains_key(&('A', 'V')), "manual=0 应真正清零 auto 的 -50");
+    assert_eq!(loaded.pair_value('T', 'o'), (-20, "手动"));
+    assert_eq!(loaded.pair_value('x', 'z'), (0, "未设置"));
+
+    // 第二次保存触发 .bak 原子备份存在
+    project.save_kerning(&loaded).unwrap();
+    assert!(project.root.join("kerning.json.bak").exists());
+}

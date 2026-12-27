@@ -194,9 +194,11 @@ pub fn render_ref_glyph_in_box(ch: char, size: u32, rgb_color: [u8; 3], alpha: f
 }
 
 /// 打字试试实时排版条：把输入字符用当前笔迹绘制（缺字用浅灰参照字提示），超宽时自动两行排布。
+/// `kerning` 为字偶距微调（(左字,右字)->步进增减 font units，负数收紧），仅作用于两边都有真实手写字形且非缺字的相邻对。
 /// 返回 `(RGBA 图, 去重后的缺字列表)`。
 pub fn render_typing_strip(
     items: &[(char, Option<Arc<BezPath>>, u16, i16, i16, f32)],
+    kerning: &std::collections::BTreeMap<(char, char), i16>,
     max_w: u32,
 ) -> (RgbaImage, Vec<char>) {
     let max_w = max_w.max(260);
@@ -220,25 +222,45 @@ pub fn render_typing_strip(
     for _attempt in 0..14 {
         lines.clear();
         let limit_w = (max_w as f64 - 32.0) / scale_k;
-        let mut cur_line = Vec::new();
+        let mut cur_line: Vec<usize> = Vec::new();
         let mut cur_w = 0.0;
-        for (i, (ch, _, adv, _, _, _)) in items.iter().enumerate() {
+        for (i, (ch, b_opt, adv, _, _, _)) in items.iter().enumerate() {
             let a = *adv as f64;
-            if !cur_line.is_empty() && cur_w + a > limit_w && !is_closing_punct(*ch) {
+            // 折行预估与实际步进用同一对间距规则：同非空行首字不接前一字的 Kerning
+            let kern_step = if cur_line.is_empty() {
+                0.0
+            } else {
+                let prev_idx = *cur_line.last().unwrap();
+                pair_kern_delta(kerning, Some((items[prev_idx].0, items[prev_idx].1.is_some())), (*ch, b_opt.is_some())) as f64
+            };
+            if !cur_line.is_empty() && cur_w + a + kern_step > limit_w && !is_closing_punct(*ch) {
                 lines.push(std::mem::take(&mut cur_line));
                 cur_w = 0.0;
             }
+            // 换行后的首字不加前一个字（在上一行末尾）的 Kerning
+            let add_w = if cur_line.is_empty() { a } else { a + kern_step };
             cur_line.push(i);
-            cur_w += a;
+            cur_w += add_w;
         }
         if !cur_line.is_empty() { lines.push(cur_line); }
         if lines.len() <= 2 { break; }
         scale_k *= 0.86;
     }
 
-    // 计算最长的实际行宽（像素），画布宽度贴合内容不强行拉宽
+    // 计算最长的实际行宽（像素），包含相邻字对的 Kerning 调整，保证画布右缘与实际排版末字一致贴合
     let line_px_w = |line: &Vec<usize>| -> f64 {
-        line.iter().map(|&i| items[i].2 as f64 * scale_k).sum()
+        let mut w_em = 0.0f64;
+        for (pos, &idx) in line.iter().enumerate() {
+            let (ch, bez, adv, _, _, _) = &items[idx];
+            let prev = if pos == 0 {
+                None
+            } else {
+                let pidx = line[pos - 1];
+                Some((items[pidx].0, items[pidx].1.is_some()))
+            };
+            w_em += *adv as f64 + pair_kern_delta(kerning, prev, (*ch, bez.is_some())) as f64;
+        }
+        w_em * scale_k
     };
     let max_line_px = lines.iter().map(line_px_w).fold(0.0f64, f64::max);
     let w = (max_line_px + 32.0).ceil() as u32 + 2;
@@ -251,8 +273,13 @@ pub fn render_typing_strip(
         let base_y = 12.0 + li as f64 * line_h + 820.0 * scale_k;
         draw_hline(&mut buf, base_y.round() as i32, 12, w as i32 - 12, [0xD9, 0xE1, 0xDC]);
         let mut x_cursor: f64 = 16.0;
+        let mut prev_glyph: Option<(char, bool)> = None;
         for &idx in line {
             let (ch, bez_opt, adv, ox, oy, sc) = &items[idx];
+            let cur_glyph = (*ch, bez_opt.is_some());
+            // 在当前字画出之前应用与前一个字对的 Kerning 步进调整（与 TTF GPOS valueRecord1.x_advance 效果一致）
+            let kern = pair_kern_delta(kerning, prev_glyph, cur_glyph) as f64;
+            x_cursor += kern * scale_k;
             if let Some(bez) = bez_opt {
                 let user = core_font::apply_adjustment(bez, *adv, *sc, *ox, *oy);
                 // 直接在局部方形小块光栅化再贴图，更快且无跨字叠影
@@ -274,10 +301,18 @@ pub fn render_typing_strip(
                 }
             }
             x_cursor += *adv as f64 * scale_k;
+            prev_glyph = Some(cur_glyph);
         }
     }
 
     (buf, missing)
+}
+
+/// 相邻两个字符对的 Kerning 步进增量（仅当左右两侧都是真实手写字形时生效；换行首字 prev=None 时为 0）。
+fn pair_kern_delta(kerning: &std::collections::BTreeMap<(char, char), i16>, prev: Option<(char, bool)>, cur: (char, bool)) -> i16 {
+    let Some((pc, prev_has)) = prev else { return 0 };
+    if !prev_has || !cur.1 { return 0; }
+    kerning.get(&(pc, cur.0)).copied().unwrap_or(0)
 }
 
 fn map_elements(src: &BezPath, f: &impl Fn(Point) -> Point) -> BezPath {

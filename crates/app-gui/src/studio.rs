@@ -60,6 +60,12 @@ pub struct StudioApp {
 
     pub import_batches: Vec<PendingBatch>,
 
+    pub kerning: core_model::KerningData,
+    pub kerning_rev: u64,
+    pub show_kerning_panel: bool,
+    pub kerning_left_input: Entity<InputState>,
+    pub kerning_right_input: Entity<InputState>,
+
     pub name_zh: Entity<InputState>,
     pub name_en: Entity<InputState>,
     pub chars_input: Entity<TextareaState>,
@@ -102,6 +108,8 @@ impl StudioApp {
         let starter: String = starter_small_chars().into_iter().collect();
         let chars_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("粘贴或输入想写的字（自动去重，空格无需手写）").default_value(starter).rows(5));
         let phrase_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入一句话试试你的笔迹……").default_value("山河故人，来日方长。"));
+        let kerning_left_input = cx.new(|cx| InputState::new(window, cx).placeholder("左字").default_value("T"));
+        let kerning_right_input = cx.new(|cx| InputState::new(window, cx).placeholder("右字").default_value("o"));
 
         let s_scale = cx.new(|_| SliderState::new().min(0.5).max(1.6).step(0.01).default_value(1.0f32));
         let s_offx = cx.new(|_| SliderState::new().min(-200.0).max(200.0).step(5.0).default_value(0.0f32));
@@ -122,6 +130,8 @@ impl StudioApp {
         subscriptions.push(cx.subscribe(&name_en, |_this: &mut Self, _e, _ev: &InputEvent, cx| {
             cx.notify();
         }));
+        subscriptions.push(cx.subscribe(&kerning_left_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify()));
+        subscriptions.push(cx.subscribe(&kerning_right_input, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify()));
 
         for s in [&s_scale, &s_offx, &s_offy, &s_adv] {
             subscriptions.push(cx.subscribe(s, |this: &mut Self, _e: Entity<SliderState>, ev: &SliderEvent, cx| {
@@ -162,6 +172,8 @@ impl StudioApp {
             show_help_overlay: false,
             save_dir: crate::logic::default_projects_root(),
             import_batches: Vec::new(),
+            kerning: core_model::KerningData::default(), kerning_rev: 0, show_kerning_panel: false,
+            kerning_left_input, kerning_right_input,
             name_zh, name_en, chars_input, phrase_input,
             s_scale, s_offx, s_offy, s_adv,
             live_adjust: None,
@@ -194,6 +206,7 @@ impl StudioApp {
     pub fn open_project_at(&mut self, dir: &Path, cx: &mut Context<Self>) -> Result<(), String> {
         let p = Project::open(dir)?;
         let root_str = p.root.display().to_string();
+        self.kerning = p.load_kerning();
         self.project = Some(Arc::new(p));
         self.glyphs = BTreeMap::new();
         self.refresh_from_project();
@@ -202,6 +215,8 @@ impl StudioApp {
         self.photo_sheet = None;
         self.prompt_font_picker = None;
         self.just_added_char = None;
+        self.kerning_rev += 1;
+        self.show_kerning_panel = false;
         let done = self.glyphs.values().filter(|e| e.active_candidate().is_some()).count();
         self.step = if done > 0 { Step::Library } else { Step::Print };
         self.status = Some((format!("已打开项目（目录 {root_str}）"), false));
@@ -215,10 +230,13 @@ impl StudioApp {
         let fz = if fz.trim().is_empty() { fe.clone() } else { fz };
         // ps_name 交给 Project::create 内部统一 sanitize 一次，避免预清洗导致 -Regular 叠加两次
         let p = Project::create(dir, &fz, &fe, &fe)?;
+        self.kerning = p.load_kerning();
         self.project = Some(Arc::new(p));
         self.glyphs = BTreeMap::new();
         self.import_batches.clear();
         self.selected_char = None;
+        self.kerning_rev += 1;
+        self.show_kerning_panel = false;
         self.refresh_from_project();
         let text: String = initial_chars.into_iter().collect();
         self.set_chars_text(text, window, cx);
@@ -246,6 +264,11 @@ impl StudioApp {
         let added = picked.len();
         self.set_chars_text(merged.into_iter().collect(), window, cx);
         self.set_status(format!("新加了 {added} 个字（已自动跳过输入框里和字库中已有的字）。"), false, cx);
+    }
+
+    /// 当前生效的 Kerning 字符对映射（关闭总开关时返回空表，预览与导出共用）。
+    pub fn kerning_char_map(&self) -> BTreeMap<(char, char), i16> {
+        if self.kerning.enabled { self.kerning.effective_char_pairs() } else { BTreeMap::new() }
     }
 
     pub fn current_preset(&self) -> Preset {

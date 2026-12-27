@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use kurbo::{BezPath, Point};
 use write_fonts::types::{FWord, Fixed, GlyphId, NameId, Tag, UfWord, Version16Dot16};
+use crate::gpos::build_gpos;
 use write_fonts::{
     FontBuilder, OffsetMarker,
     tables::{
@@ -81,8 +82,13 @@ fn i16_checked(v: f64, what: &str) -> Result<i16, FontError> {
 fn u16_advance(v: u16) -> u16 { v.clamp(50, 32767) }
 
 /// 编译完整的 TrueType 字体字节流。
-/// 约定：Glyph ID 0 恒为 `.notdef`；U+0020 始终有字宽（无轮廓映射到空格 GID）；cmap 同时含 format 4 与 12。
-pub fn compile_ttf(metrics: &FontMetricsInput, glyphs: Vec<GlyphInput>) -> Result<Vec<u8>, FontError> {
+/// `kerning` 为 (左字符, 右字符) -> X 方向微调值（负数收紧、正数拉开，单位 font units）；空 map 时不写 GPOS 表。
+/// 约定：Glyph ID 0 恒为 `.notdef`；U+0020 始终有字宽；cmap 同时含 format 4 与 12。
+pub fn compile_ttf(
+    metrics: &FontMetricsInput,
+    glyphs: Vec<GlyphInput>,
+    kerning: &std::collections::BTreeMap<(char, char), i16>,
+) -> Result<Vec<u8>, FontError> {
     let mut sorted = BTreeMap::<u32, GlyphInput>::new();
     for g in glyphs {
         sorted.insert(g.ch as u32, g);
@@ -101,6 +107,7 @@ pub fn compile_ttf(metrics: &FontMetricsInput, glyphs: Vec<GlyphInput>) -> Resul
 
     let mut metrics_h: Vec<LongMetric> = vec![LongMetric::new(500, nd_simple.bbox.x_min)];
     let mut cmap_map: Vec<(char, GlyphId)> = Vec::new();
+    let mut char_to_gid: std::collections::BTreeMap<char, u16> = std::collections::BTreeMap::new();
     let mut gids_sorted: Vec<u16> = Vec::new();
 
     let mut max_points = nd_simple.contours.iter().map(|c| c.len()).sum::<usize>();
@@ -154,6 +161,7 @@ pub fn compile_ttf(metrics: &FontMetricsInput, glyphs: Vec<GlyphInput>) -> Resul
         metrics_h.push(LongMetric::new(adv_out, lsb));
         builder.add_glyph(&glyph).map_err(|e| FontError::Build(format!("GID {gid_val}: {e:?}")))?;
         cmap_map.push((g.ch, gid));
+        char_to_gid.insert(g.ch, gid_val as u16);
         gids_sorted.push(gid_val as u16);
 
         max_adv = max_adv.max(adv_out);
@@ -266,6 +274,19 @@ pub fn compile_ttf(metrics: &FontMetricsInput, glyphs: Vec<GlyphInput>) -> Resul
         .add_table(&glyf).map_err(|e| FontError::Build(format!("glyf: {e:?}")))?
         .add_table(&name).map_err(|e| FontError::Build(format!("name: {e:?}")))?
         .add_table(&post).map_err(|e| FontError::Build(format!("post: {e:?}")))?;
+
+    // GPOS 字偶距表：把字符对映射到实际分配的 GID（不在字库里的字符对自动跳过），绝不改动 hmtx 字宽
+    if !kerning.is_empty() {
+        let mut gid_pairs: std::collections::BTreeMap<(u16, u16), i16> = std::collections::BTreeMap::new();
+        for (&(l, r), &k) in kerning {
+            if let (Some(&lg), Some(&rg)) = (char_to_gid.get(&l), char_to_gid.get(&r)) {
+                gid_pairs.insert((lg, rg), k);
+            }
+        }
+        if let Some(gpos) = build_gpos(&gid_pairs) {
+            fb.add_table(&gpos).map_err(|e| FontError::Build(format!("GPOS: {e:?}")))?;
+        }
+    }
 
     Ok(fb.build())
 }

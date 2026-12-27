@@ -370,7 +370,7 @@ fn full_synthetic_roundtrip_pdf_to_font() {
         family_zh: project.meta.family_zh.clone(),
         ps_name: project.meta.ps_name.clone(),
         units_per_em: 1000, ascender: 850, descender: -200,
-    }, compiled_inputs).unwrap();
+    }, compiled_inputs, &std::collections::BTreeMap::new()).unwrap();
 
     // 保存一份到 gitignored 的 artifacts/ 供外部 FreeType 实渲染验证脚本使用（失败不影响测试）
     if let Ok(dir) = std::env::current_dir().map(|p| p.join("../../artifacts")) {

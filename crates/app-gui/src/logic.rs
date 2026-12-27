@@ -161,6 +161,9 @@ pub fn export_font_bytes(project: &Project) -> Result<(Vec<u8>, usize), String> 
         return Err("字库里还没有完成的手写字，请先导入扫描件或替换图片。".into());
     }
     let count = glyphs.iter().filter(|g| g.outline.is_some()).count();
+    // 加载项目 Kerning 表（关闭或未设置时传空表）
+    let kd = project.load_kerning();
+    let km = if kd.enabled { kd.effective_char_pairs() } else { std::collections::BTreeMap::new() };
     let bytes = compile_ttf(&FontMetricsInput {
         family_en: project.meta.family_en.clone(),
         family_zh: project.meta.family_zh.clone(),
@@ -168,7 +171,7 @@ pub fn export_font_bytes(project: &Project) -> Result<(Vec<u8>, usize), String> 
         units_per_em: project.meta.units_per_em,
         ascender: project.meta.ascender,
         descender: project.meta.descender,
-    }, glyphs).map_err(|e| e.to_string())?;
+    }, glyphs, &km).map_err(|e| e.to_string())?;
     Ok((bytes, count))
 }
 

@@ -6,6 +6,7 @@ mod logic;
 mod page_import;
 mod page_library;
 mod page_name;
+pub mod kerning_ui;
 pub mod photo_sheet;
 pub mod prompt_font_ui;
 pub mod render_img;

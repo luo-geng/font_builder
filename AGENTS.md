@@ -49,6 +49,7 @@
   <project>/
   ├── project.json          # family_en/family_zh/ps_name/project_id/units_per_em/ascender/descender + 可选 prompt_font_path/prompt_font_index/prompt_font_label（#[serde(default)]）
   ├── glyphs.json           # "U+XXXX" -> { active_id, candidates: [...], advance_width, offset_x, offset_y, scale }
+  ├── kerning.json          # 可选英文字偶距：{ enabled, auto: {key: i16}, manual: {key: i16} }，manual 覆盖 auto
   ├── templates/
   │   └── template_map.json  # page_id -> { project_id, preset_id, cols, rows, page_index, cells: [{row, col, codepoint}] }
   └── glyphs/U+XXXX/<cand_id>.svg   # SVG 存文件，glyphs.json 只存相对 svg_path
@@ -59,6 +60,7 @@
   - 扫描导入默认 **Keep as Candidate**（可选 Overwrite / Skip），不默认覆盖用户成果。
   - 拍照补字收进：合并新候选后 `set_active_candidate` **立即显示新写法**，旧候选完整保留可切回。
   - 每个候选记 `source_pdf_sha256` 与 `page_id`；同源重复导入自动跳过。`advance_width/offset_x/offset_y/scale` 是**字符级共享参数**：拍照存 `placed_bez` 原始 SVG、校样滑块写 `update_adjustment`（已有 entry 的非默认 `scale/offset` 用逆仿射抵消保持旧候选与 TTF 一致），切换 `active_id` 保留这些参数。
+  - **Kerning 存储规则**：独立存 `kerning.json`（绝不塞进以 `"U+XXXX"` 为键的 `glyphs.json`），key 用 `"U+XXXX U+XXXX"` 单空格分隔（禁逗号分隔防英文逗号本身入对歧义）；`auto` 与 `manual` 两层，`manual` 覆盖 `auto`（含 `manual=0` 明确归零），重算推荐只刷新 `auto` 不冲手动值；`enabled=false` 时不生效。老项目无 `kerning.json` 时 `load_kerning` 返回默认空表且不主动写文件。
 
 ## 5. TTF 编译硬性规则
 
@@ -67,10 +69,12 @@
 - **二次曲线**：`kurbo` 三次转二次后相邻 off-curve 之间插隐含 on-curve 中点；on-curve 点设 `FLAG_ON_CURVE`。
 - **非零环绕方向**：外轮廓与内孔方向相反，保证 `o`/`口`/`日` 空心（测试用非零环绕点内判定验字腔中心）。
 - **表完整性**：`cmap`（format 4 + 12）、`glyf`、`loca`、`hmtx`、`hhea`、`head`、`maxp`、`name`、`OS/2`（`fsType = 0`）、`post`（format 3）。`name` 含 `(3,1)` UTF-16BE 与 `(1,0)` 记录（中英文家族名、无空格 ASCII PS 名）。`hhea` 与 `OS/2` typo/win ascender/descender 合理一致防 Windows 裁切。
+- **Kerning 表（`GPOS`）**：英文字偶距用 **OpenType `GPOS`**（不用老式 `kern` 表，Mac CoreText 优先/只认 GPOS）：`kern` feature、`PairPos` format 1、脚本 `DFLT` + `latn`（升序，`LangSys` `required_feature_index=0xFFFF`）；调整量放左字 `valueRecord1.x_advance`（后续字整体平移不错位），`valueRecord2` 全空 format 0；`PairSet` 按 `second_glyph` 升序、`pair_sets` 顺序与 `Coverage` 一致；无有效非零对时不写 `GPOS`；绝不改 `hmtx` 字宽。测试用 HarfBuzz `hb-shape`（本机已装，对比开 kern 与 `--features=-kern` 的 `x_advance`）验证真实排版生效。
+- **自动 Kerning 估算**：`core_font::auto_kern_pairs` 按各字经 `apply_adjustment` 后的最终 em 轮廓，在左右字垂直墨迹重叠高度区间均匀采 8 条横线量共同有墨行的间隙中位数求收紧量，并约束最紧行重叠不超 15 units；只做 ASCII 字母对与白名单英文标点搭配，全角中文不做；界面入口在「看字导出」打字条右侧「英文间距微调」（不加第 5 步），打字预览 `render_typing_strip` 与 TTF `GPOS` 同步生效。
 
 ## 6. 工作区 Crate 划分
 
-- `core-model`：schema、原子 IO、`template_map` 追加、`glyphs.json` 合并去重（无重算法依赖）。
+- `core-model`：schema、原子 IO、`template_map` 追加、`glyphs.json` 合并去重、`kerning.json` 存取（无重算法依赖）。
 - `core-template`：预设几何、字表、页 ID/QR、`prompt_font` 本机字体读取、PDF 生成（轮廓矢量 + 逐字回退）。
 - `core-vision`：`hayro` 光栅化、四角定位与单应 warp、`rqrr`、R 通道二值化去噪、切格、单图二值化。
 - `core-vector`：visioncortex 轮廓 → 固定映射（扫描）或中性映射 + `photo_initial_layout`（拍照）→ SVG / `BezPath`。

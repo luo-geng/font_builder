@@ -83,6 +83,20 @@ impl Project {
         atomic_write_json(&self.root.join("project.json"), &self.meta).map_err(|e| e.to_string())
     }
 
+    /// 读取项目的 Kerning 微调表（老项目没有 kerning.json 时返回默认空表，不往目录写多余文件）。
+    pub fn load_kerning(&self) -> crate::KerningData {
+        let path = self.root.join("kerning.json");
+        if !path.exists() {
+            return crate::KerningData::default();
+        }
+        read_json(&path).unwrap_or_default()
+    }
+
+    /// 原子保存 Kerning 微调表（走项目统一的 .tmp -> .bak -> rename 流程）。
+    pub fn save_kerning(&self, data: &crate::KerningData) -> Result<(), String> {
+        atomic_write_json(&self.root.join("kerning.json"), data).map_err(|e| e.to_string())
+    }
+
     pub fn load_template_map(&self) -> Result<TemplateMap, String> {
         read_json(&self.root.join("templates/template_map.json"))
     }
