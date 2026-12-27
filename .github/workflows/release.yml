@@ -31,10 +31,22 @@ jobs:
     env:
       BUILD_TARGET: ${{ matrix.target }}
       VERSION_RAW: ${{ github.ref_name }}
+      REF_TYPE: ${{ github.ref_type }}
       PKG_NAME: ${{ matrix.pkg_name }}
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: 确定并校验版本号（单一真源：根目录 Cargo.toml 的 version）
+        shell: bash
+        run: |
+          CARGO_VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          echo "CARGO_VER=$CARGO_VER" >> "$GITHUB_ENV"
+          echo "Cargo.toml 版本=$CARGO_VER，触发 ref=$VERSION_RAW（$REF_TYPE）"
+          if [ "$REF_TYPE" = "tag" ] && [ "$VERSION_RAW" != "v$CARGO_VER" ]; then
+            echo "::error::Git tag ($VERSION_RAW) 与 Cargo.toml version ($CARGO_VER) 不一致。请先把 Cargo.toml 的 version 改为目标版本并提交推 dev，再删除旧 tag 重打 v$CARGO_VER。"
+            exit 1
+          fi
 
       - name: 安装 Rust stable 与目标
         shell: bash
@@ -47,6 +59,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libvulkan-dev pkg-config poppler-utils rpm
+
+      - name: 清理 macOS 编译用不到的模拟器运行时与旧版 Xcode（编译前清盘，防磁盘满导致编译或 hdiutil 失败）
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set +e
+          echo "=== 清理前磁盘 ==="
+          df -h /
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* /Library/Developer/CoreSimulator/Volumes/* "$HOME/Library/Developer/CoreSimulator/Caches/"* || true
+          CUR_XCODE=$(dirname "$(dirname "$(xcode-select -p 2>/dev/null)")")
+          for x in /Applications/Xcode*.app; do
+            if [ -d "$x" ] && [ "$x" != "$CUR_XCODE" ]; then sudo rm -rf "$x"; fi
+          done
+          echo "=== 清理后磁盘 ==="
+          df -h /
 
       - name: 先跑核心测试把关（用 --release 编译以便与下一步 build --release 共用编译产物，省去 debug 重复编译）
         shell: bash
@@ -61,22 +88,7 @@ jobs:
         shell: bash
         env:
           REQUIRE_RPM: "1"
-        run: bash scripts/package_linux.sh "target/$BUILD_TARGET/release/handwriting-font-studio" "$VERSION_RAW" dist-linux
-
-      - name: 清理 macOS 编译用不到的模拟器运行时与旧版 Xcode（防磁盘满导致 hdiutil 失败）
-        if: matrix.target == 'aarch64-apple-darwin'
-        shell: bash
-        run: |
-          set +e
-          echo "=== 清理前磁盘 ==="
-          df -h /
-          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* /Library/Developer/CoreSimulator/Volumes/* "$HOME/Library/Developer/CoreSimulator/Caches/"* || true
-          CUR_XCODE=$(dirname "$(dirname "$(xcode-select -p 2>/dev/null)")")
-          for x in /Applications/Xcode*.app; do
-            if [ -d "$x" ] && [ "$x" != "$CUR_XCODE" ]; then sudo rm -rf "$x"; fi
-          done
-          echo "=== 清理后磁盘 ==="
-          df -h /
+        run: bash scripts/package_linux.sh "target/$BUILD_TARGET/release/handwriting-font-studio" "$CARGO_VER" dist-linux
 
       - name: 从仓库内置官方包安装 NSIS 3.10（固定 SHA256 校验，零联网下载、不执行第三方脚本）
         if: matrix.target == 'x86_64-pc-windows-msvc'
@@ -99,12 +111,12 @@ jobs:
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows.ps1 -Version $env:VERSION_RAW -OutFile "dist/$env:PKG_NAME" -BinPath "target/$env:BUILD_TARGET/release/handwriting-font-studio.exe"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows.ps1 -Version $env:CARGO_VER -OutFile "dist/$env:PKG_NAME" -BinPath "target/$env:BUILD_TARGET/release/handwriting-font-studio.exe"
 
       - name: 打包 macOS app + icns 图标 + dmg（ad-hoc 签名供 Apple Silicon 运行）
         if: matrix.target == 'aarch64-apple-darwin'
         shell: bash
-        run: bash scripts/package_macos.sh "target/$BUILD_TARGET/release/handwriting-font-studio" "$VERSION_RAW" "dist/$PKG_NAME"
+        run: bash scripts/package_macos.sh "target/$BUILD_TARGET/release/handwriting-font-studio" "$CARGO_VER" "dist/$PKG_NAME"
 
       - name: 上传 Linux 安装包（deb / rpm）
         if: matrix.target == 'x86_64-unknown-linux-gnu'

@@ -1,20 +1,21 @@
 ﻿# 统一的 Windows 打包脚本：调用 NSIS 生成安装器 setup.exe（不打 .zip；默认管理员 UAC 安装到 C:\Program Files，所有用户可用）。
-# 用法（PowerShell）：
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_windows.ps1 -Version v0.1.0
+# 用法（PowerShell）：-Version 省略或传 auto 时自动取根目录 Cargo.toml 的版本
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_windows.ps1
 # 前置依赖：先执行 cargo build --release -p app-gui --bin handwriting-font-studio，并安装 NSIS（winget install NSIS.NSIS）。
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "auto",
     [string]$OutFile = "",
     [string]$BinPath = ""
 )
 
 $ErrorActionPreference = "Stop"
 
-$ver = $Version.TrimStart('v')
-$ver = ($ver -replace '[^0-9.]', '')
-if ($ver -notmatch '^\d+\.\d+') { $ver = "0.1.0" }
-
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+# 版本单一真源：根目录 Cargo.toml 的 workspace version；传 auto/空或非法版本时回退到它
+$cargoVerMatch = Select-String -Path (Join-Path $repoRoot "Cargo.toml") -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+$cargoVer = $cargoVerMatch.Matches[0].Groups[1].Value
+$ver = ($Version.TrimStart('v') -replace '[^0-9.]', '')
+if ($ver -notmatch '^\d+\.\d+') { $ver = $cargoVer }
 if ([string]::IsNullOrWhiteSpace($BinPath)) {
     $binPath = Join-Path $repoRoot "target\release\handwriting-font-studio.exe"
 } elseif (-not [System.IO.Path]::IsPathRooted($BinPath)) {

@@ -1,23 +1,24 @@
 #!/usr/bin/env bash
 # 统一的 Linux 打包脚本：生成 .deb 与 .rpm（不含 .tar.gz）。
-# 用法：scripts/package_linux.sh <release二进制路径> <版本号或tag(如 v0.1.0)> <输出目录>
+# 用法：scripts/package_linux.sh <release二进制路径> [版本号或tag/auto(默认 auto 读 Cargo.toml)] [输出目录]
 # 环境变量：REQUIRE_RPM=1 时若没有 rpmbuild 则报错退出（CI 使用，防止悄悄漏掉 rpm 包）。
 # 兼容性说明：固定建议在 Ubuntu 22.04（glibc 2.35）构建，打出的二进制可在 Ubuntu 22.04+/24.04、
 # Debian 12（glibc 2.36）、Debian 13（glibc 2.41）上直接运行；不要改到 glibc 更新的机器上打包。
 set -euo pipefail
 
 BIN=${1:?"请传入二进制文件路径"}
-VER_RAW=${2:-"0.1.0"}
+VER_RAW=${2:-auto}
 OUT_DIR=${3:-"dist-linux"}
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+# 版本单一真源：根目录 Cargo.toml 的 workspace version；参数传 auto/空或非数字版本时都用它
+CARGO_VER=$(grep -m1 '^version = ' "$REPO_ROOT/Cargo.toml" | cut -d'"' -f2)
 VER=${VER_RAW#v}
 VER=$(printf '%s' "$VER" | tr -cd '0-9.')
-# deb/rpm 的版本号必须以「数字.数字」开头；workflow_dispatch 手动触发传入分支名（如 dev）时回退 0.1.0
-if ! printf '%s' "$VER" | grep -qE '^[0-9]+\.[0-9]+'; then VER="0.1.0"; fi
+if ! printf '%s' "$VER" | grep -qE '^[0-9]+\.[0-9]+'; then VER="$CARGO_VER"; fi
 [ -x "$BIN" ] || { echo "二进制不存在或不可执行: $BIN" >&2; exit 1; }
 
 NAME="handwriting-font-studio"
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 OUT_ABS=$(mkdir -p "$OUT_DIR" && cd "$OUT_DIR" && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

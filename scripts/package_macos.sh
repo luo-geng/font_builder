@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # 统一的 macOS 打包脚本：生成 手写字体工坊.app（带 .icns 图标）+ ad-hoc 签名 + 标准 .dmg（含 Applications 拖放链接）。
 # 仅在 macOS 上运行（依赖系统自带 hdiutil / codesign / sips / iconutil，无需 brew 安装第三方工具）。
-# 用法：scripts/package_macos.sh <release二进制路径> <版本号或tag(如 v0.1.0)> <输出dmg路径>
+# 用法：scripts/package_macos.sh <release二进制路径> [版本号或tag/auto(默认 auto 读 Cargo.toml)] [输出dmg路径]
 set -euo pipefail
 
 BIN=${1:?"请传入 release 二进制路径（如 target/release/handwriting-font-studio）"}
-VER_RAW=${2:-"0.1.0"}
+VER_RAW=${2:-auto}
 OUT_DMG=${3:-"dist/handwriting-font-studio-macos-arm64.dmg"}
-
-VER=${VER_RAW#v}
-VER=$(printf '%s' "$VER" | tr -cd '0-9.')
-# CFBundleShortVersionString 要求 X.Y.Z 纯数字点分格式；非 tag 手动构建（分支名等）回退 0.1.0
-if ! printf '%s' "$VER" | grep -qE '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then VER="0.1.0"; fi
-[ -f "$BIN" ] || { echo "二进制不存在: $BIN（请先 cargo build --release -p app-gui --bin handwriting-font-studio）" >&2; exit 1; }
-command -v hdiutil >/dev/null 2>&1 || { echo "本脚本只能在 macOS 上运行（缺少 hdiutil）" >&2; exit 1; }
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+# 版本单一真源：根目录 Cargo.toml 的 workspace version；CFBundleShortVersionString 需纯 X.Y.Z 数字格式
+CARGO_VER=$(grep -m1 '^version = ' "$REPO_ROOT/Cargo.toml" | cut -d'"' -f2 | tr -cd '0-9.' | cut -d. -f1-3)
+VER=${VER_RAW#v}
+VER=$(printf '%s' "$VER" | tr -cd '0-9.')
+if ! printf '%s' "$VER" | grep -qE '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then VER="$CARGO_VER"; fi
+[ -f "$BIN" ] || { echo "二进制不存在: $BIN（请先 cargo build --release -p app-gui --bin handwriting-font-studio）" >&2; exit 1; }
+command -v hdiutil >/dev/null 2>&1 || { echo "本脚本只能在 macOS 上运行（缺少 hdiutil）" >&2; exit 1; }
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 

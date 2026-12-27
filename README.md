@@ -102,15 +102,15 @@
 
 ## 打包安装包（各平台本地命令）
 
-原则：**各平台在对应系统的机器上原生打包**，本地打包与 GitHub CI 共用同一套脚本（仓库内脚本与 CI 行为完全一致）。
+原则：**各平台在对应系统的机器上原生打包**，本地打包与 GitHub CI 共用同一套脚本（仓库内脚本与 CI 行为完全一致）。打包脚本的版本参数都支持传 `auto`（省略参数时默认就是 `auto`），自动读取根目录 `Cargo.toml` 的版本号，**不需要每次手改命令里的版本字符串**。
 
 ### 1) macOS（在 Mac 上，无需装任何额外工具）
 
-系统自带 `hdiutil`、`codesign`、`sips`、`iconutil`。脚本会自动从 `assets/icon.png` 生成 `.icns` 图标、生成 `Info.plist`（版本号取你传入的版本号）、做 Apple Silicon 必需的 ad-hoc 签名，并打出带 `Applications` 拖放链接的 `.dmg`：
+系统自带 `hdiutil`、`codesign`、`sips`、`iconutil`。脚本会自动从 `assets/icon.png` 生成 `.icns` 图标、生成 `Info.plist`（版本号默认取 `Cargo.toml`）、做 Apple Silicon 必需的 ad-hoc 签名，并打出带 `Applications` 拖放链接的 `.dmg`：
 
 ```bash
 cargo build --release -p app-gui --bin handwriting-font-studio
-bash scripts/package_macos.sh target/release/handwriting-font-studio v0.1.0 dist/handwriting-font-studio-macos-arm64.dmg
+bash scripts/package_macos.sh target/release/handwriting-font-studio auto dist/handwriting-font-studio-macos-arm64.dmg
 ```
 
 产物：`dist/handwriting-font-studio-macos-arm64.dmg`。
@@ -122,7 +122,7 @@ Ubuntu / Debian 先装打包工具（`rpmbuild` 由 `rpm` 包提供）：
 ```bash
 sudo apt-get install -y dpkg rpm
 cargo build --release -p app-gui --bin handwriting-font-studio
-REQUIRE_RPM=1 bash scripts/package_linux.sh target/release/handwriting-font-studio v0.1.0 dist-linux
+REQUIRE_RPM=1 bash scripts/package_linux.sh target/release/handwriting-font-studio auto dist-linux
 ```
 
 产物：`dist-linux/handwriting-font-studio_<版本>_amd64.deb` 与 `dist-linux/handwriting-font-studio-<版本>-1.<dist>.x86_64.rpm`（文件名后缀里的 dist 由 rpmbuild 生成）。设 `REQUIRE_RPM=1` 可在缺 `rpmbuild` 时直接报错而不是悄悄跳过。
@@ -139,23 +139,45 @@ winget install NSIS.NSIS
 # 或者去 https://nsis.sourceforge.io/ 下载安装包安装
 ```
 
-打包命令（`package_windows.ps1` 会自动找到 PATH 或默认安装目录下的 `makensis.exe`）：
+打包命令（`package_windows.ps1` 会自动找到 PATH 或默认安装目录下的 `makensis.exe`，版本号默认读 `Cargo.toml`）：
 
 ```powershell
 cargo build --release -p app-gui --bin handwriting-font-studio
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_windows.ps1 -Version v0.1.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_windows.ps1
 ```
 
 产物：`dist\handwriting-font-studio-windows-x86_64-setup.exe`。
 
-### 4) 自动构建与发布到 GitHub
+### 4) 版本号怎么同步？怎么升级发一个新版本？
 
-- 打标签推送自动发布：
-  ```bash
-  git tag v0.1.0
-  git push origin v0.1.0
-  ```
-  `release.yml` 会在 `ubuntu-22.04`、`windows-latest`、`macos-latest` 三个 runner 上并行安装 Rust `stable`、先用 `cargo test --release` 跑核心测试把关（与 release 编译共用编译产物，省去 debug 重复编译）、编译 release、调用上述三个打包脚本（Windows 镜像未预装 NSIS，流水线会使用仓库 `third_party/` 内置的官方 NSIS 3.10 便携包（解压前强制校验固定 SHA256，不联网下载也不执行第三方安装脚本）），并把原始 `.dmg`、`-setup.exe`、`.deb`、`.rpm` 附到对应 GitHub Release 下（Release 页面上的附件就是原始安装包，不带 `.zip`；Actions 页面的 CI Artifact 下载容器是 GitHub 自己套的 zip 外壳，属正常现象）。
+**版本号只有一个源头：根目录 `Cargo.toml` 里 `[workspace.package]` 的 `version`**（当前 `0.1.0`）。其它地方全部自动从它取，不需要手动改：
+
+| 出现版本号的地方 | 来源（自动同步） |
+|---|---|
+| 软件界面左下角 `手写字体工坊 vX.Y.Z` | 编译期宏 `env!("CARGO_PKG_VERSION")`（直接读 `Cargo.toml`） |
+| macOS `.app` 的 `Info.plist` 版本号 | `package_macos.sh` 默认取 `Cargo.toml` version |
+| Linux `.deb` / `.rpm` 的版本号 | `package_linux.sh` 默认取 `Cargo.toml` version |
+| Windows 安装器与「设置 → 应用」里的版本号 | `package_windows.ps1` 默认取 `Cargo.toml` version → 传给 NSIS `DisplayVersion` |
+
+**以后每次升级发版只需四步**（把 `0.2.0` 换成你想发的版本号）：
+
+```bash
+# 1. 改根目录 Cargo.toml 的 version = "0.2.0"
+# 2. 本地跑测试确认没问题后提交，推送到 dev
+cargo test -p core-model -p core-template -p core-vision -p core-vector -p core-font
+git add Cargo.toml Cargo.lock
+git commit -m "release: v0.2.0"
+git push origin dev
+
+# 3. 打同名标签 v0.2.0（必须带 v 前缀，且与 Cargo.toml 完全一致）并推送
+git tag v0.2.0
+git -c http.version=HTTP/1.1 -c http.postBuffer=10485760 push origin v0.2.0
+```
+（这条 git push 参数是给走本地代理的网络防 HTTP/2 断流用的；如果你的网络直连正常，普通 `git push origin v0.2.0` 也可以。）
+
+推送 tag 后 `release.yml` 会先在每个平台**校验 tag 是否等于 `v` + `Cargo.toml` version**：如果你改了 tag 却忘了改 `Cargo.toml`（例如 tag 写 `v0.3.0` 但 `Cargo.toml` 还是 `0.2.0`），流水线会立刻报错拒绝发布，不会把界面版本和安装包版本做成不一样的。
+
+`release.yml` 在 `ubuntu-22.04`、`windows-latest`、`macos-latest` 三个 runner 上并行安装 Rust `stable`、先用 `cargo test --release` 跑核心测试把关（与 release 编译共用编译产物）、编译 release、调用上述三个打包脚本（Windows 镜像未预装 NSIS，流水线使用仓库 `third_party/` 内置的官方 NSIS 3.10 便携包并强制校验 SHA256 后打包），最后由 `publish` job 自动在 GitHub 上创建对应版本的 Release，并附上原始 `.dmg`、`-setup.exe`、`.deb`、`.rpm` 四个安装包（不带 `.zip`；Actions 页面 CI Artifact 的外层 zip 只是 GitHub 的下载容器，与 Release 附件无关）。
 - 只想验证云端打包而不发 Release：在 GitHub 网页 **Actions → Release → Run workflow** 选分支手动触发（`workflow_dispatch`），`publish` 步骤只在 `v*` 标签时执行，所以手动触发只会构建并上传测试产物，不会创建 Release。
 
 图标源文件是 `assets/icon.svg`（松绿底上一张微斜练习纸、浅青基线与手写单层 `ɑ` 笔锋）。如果改了 `icon.svg`，用下面这条命令重新生成 PNG 和多尺寸 ICO（三平台共用，勿手改 PNG 导致不同步）：
