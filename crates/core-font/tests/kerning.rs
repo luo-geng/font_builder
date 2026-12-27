@@ -5,7 +5,7 @@ use std::process::Command;
 
 use core_font::{FontMetricsInput, GlyphInput, auto_kern_pairs, compile_ttf};
 use core_model::{kerning_key, KerningData};
-use kurbo::{BezPath, Point};
+use kurbo::{BezPath, Point, Shape};
 use ttf_parser::Face;
 
 fn metrics() -> FontMetricsInput {
@@ -55,7 +55,7 @@ fn sample_letter_glyphs() -> Vec<GlyphInput> {
         // V：实心倒三角（上宽下窄），字宽 640
         gi('V', poly_path(&[(0.0, 680.0), (640.0, 680.0), (320.0, 0.0)]), 640),
         // 右弯引号：放在高位的小块，字宽 240
-        gi('’', rect(80.0, 560.0, 170.0, 680.0), 240),
+        gi('\'', rect(80.0, 560.0, 170.0, 680.0), 240),
         // 中文字形不应生成 Kerning
         gi('中', rect(80.0, 20.0, 900.0, 800.0), 1000),
     ]
@@ -79,7 +79,7 @@ fn auto_kern_tightens_slanted_and_crossbar_pairs_not_straight_stems() {
     // 中文全角不参与；白名单标点 T+’ 应能生成
     assert!(!auto.contains_key(&kerning_key('中', '中')));
     assert!(!auto.contains_key(&kerning_key('中', 'o')));
-    assert!(auto.contains_key(&kerning_key('T', '’')), "白名单标点 T+’ 应生成 Kerning，实际 auto={auto:?}");
+    assert!(auto.contains_key(&kerning_key('T', '\'')), "白名单英文引号 T+' 应生成 Kerning，实际 auto={auto:?}");
 }
 
 #[test]
@@ -141,4 +141,34 @@ fn compile_ttf_with_gpos_keeps_hmtx_and_outlines_and_hb_shape_applies_pair_kern(
     let mut kd = KerningData::default();
     kd.manual.insert(kerning_key('T', 'o'), -80);
     assert_eq!(kd.effective_char_pairs().get(&('T', 'o')), Some(&-80));
+}
+
+#[test]
+fn auto_kern_handles_vertically_offset_punct_comma_and_quote() {
+    // 场景 1（英文半角）：逗号（底 -70 顶 25）与半角撇号 '（底 540 顶 680）垂直不相交但水平可嵌套
+    let comma_raw = poly_path(&[(0.0, 0.0), (80.0, 0.0), (80.0, 100.0), (20.0, 60.0), (0.0, 20.0)]);
+    let squote_raw = poly_path(&[(0.0, 0.0), (50.0, 0.0), (50.0, 140.0), (0.0, 140.0)]);
+    let (p_comma, adv_comma) = core_vector::photo_initial_layout(',', &comma_raw);
+    let (p_sq, adv_sq) = core_vector::photo_initial_layout('\'', &squote_raw);
+    assert!(p_comma.bounding_box().y1 < p_sq.bounding_box().y0 + 10.0);
+    let glyphs1 = vec![
+        GlyphInput { ch: ',', outline: Some(p_comma), advance_width: adv_comma, offset_x: 0, offset_y: 0, scale: 1.0 },
+        GlyphInput { ch: '\'', outline: Some(p_sq), advance_width: adv_sq, offset_x: 0, offset_y: 0, scale: 1.0 },
+    ];
+    let auto1 = auto_kern_pairs(&glyphs1);
+    let k1 = auto1.get(&kerning_key(',', '\'')).copied();
+    assert!(matches!(k1, Some(v) if v < 0), "英文半角逗号与撇号应生成收紧 Kerning，实际 {k1:?} (auto={auto1:?})");
+
+    // 场景 2（中文全角标点挤压）：全角句号「。」与全角右双引号「”」上方空白嵌套
+    let fw_dot = poly_path(&[(0.0, 0.0), (160.0, 0.0), (160.0, 150.0), (0.0, 150.0)]);
+    let fw_quote = poly_path(&[(0.0, 0.0), (180.0, 0.0), (180.0, 200.0), (0.0, 200.0)]);
+    let (p_fw_dot, adv_fw_dot) = core_vector::photo_initial_layout('。', &fw_dot);
+    let (p_fw_q, adv_fw_q) = core_vector::photo_initial_layout('”', &fw_quote);
+    let glyphs2 = vec![
+        GlyphInput { ch: '。', outline: Some(p_fw_dot), advance_width: adv_fw_dot, offset_x: 0, offset_y: 0, scale: 1.0 },
+        GlyphInput { ch: '”', outline: Some(p_fw_q), advance_width: adv_fw_q, offset_x: 0, offset_y: 0, scale: 1.0 },
+    ];
+    let auto2 = auto_kern_pairs(&glyphs2);
+    let k2 = auto2.get(&kerning_key('。', '”')).copied();
+    assert!(matches!(k2, Some(v) if v < 0), "中文全角句号+后双引号挤压应生成收紧 Kerning，实际 {k2:?} (auto={auto2:?})");
 }

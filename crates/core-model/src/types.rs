@@ -101,6 +101,10 @@ impl GlyphEntry {
 
 /// 判断字符是否属于排版上默认全角（advance = UPM）的字符。
 pub fn is_cjk_or_fullwidth(ch: char) -> bool {
+    // 中文标点表里特殊码区的符号（破折号、省略号、弯引号、间隔号）同样按全角字宽处理，避免「——」「……」断开错位
+    if matches!(ch, '\u{2014}' | '\u{2026}' | '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' | '\u{00B7}') {
+        return true;
+    }
     let u = ch as u32;
     // CJK 统一表意文字及扩展、日文假名、韩文音节、中文标点与全角形式。
     (0x2E80..=0x9FFF).contains(&u)

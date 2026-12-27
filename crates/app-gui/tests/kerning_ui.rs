@@ -74,7 +74,7 @@ async fn kerning_panel_persists_manual_and_keeps_it_across_auto_regen(cx: &mut T
     let rev1 = view.read_with(cx, |this, _| this.kerning_rev);
     assert!(rev1 > rev0, "修改后 kerning_rev 必须递增使预览缓存刷新");
     let disk_kd = view.read_with(cx, |this, _| this.project.as_ref().unwrap().load_kerning());
-    assert_eq!(disk_kd.manual.get(&kerning_key('T', 'o')), Some(&-40), "kerning.json 必须持久化保存 manual=-40");
+    assert_eq!(disk_kd.unwrap().manual.get(&kerning_key('T', 'o')), Some(&-40), "kerning.json 必须持久化保存 manual=-40");
 
     // 点「按笔迹生成推荐」后台跑完后，manual=-40 必须原样保留
     on_window(&handle, cx, |window, app| {
@@ -92,6 +92,6 @@ async fn kerning_panel_persists_manual_and_keeps_it_across_auto_regen(cx: &mut T
         window.render_frame(app);
     });
     assert!(view.read_with(cx, |this, _| this.kerning_char_map().is_empty()));
-    let reload = Project::open(view.read_with(cx, |this, _| this.project.as_ref().unwrap().root.clone())).unwrap().load_kerning();
+    let reload = Project::open(view.read_with(cx, |this, _| this.project.as_ref().unwrap().root.clone())).unwrap().load_kerning().unwrap();
     assert!(!reload.enabled, "关闭状态必须持久化到磁盘");
 }

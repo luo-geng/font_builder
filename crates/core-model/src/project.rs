@@ -1,4 +1,11 @@
 use crate::storage::{atomic_write, atomic_write_json, read_json};
+
+// 进程内 glyphs.json 写锁：把「读 JSON -> 改内存 -> 原子落盘」整段串行化，
+// 防止后台合并入库与主线程滑块/切候选并发读改写同一旧快照导致整批新候选被覆盖丢失。
+static GLYPHS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn glyphs_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    GLYPHS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 use crate::timefmt::now_stamp;
 use crate::types::{
     Candidate, ConflictPolicy, GlyphEntry, ProjectMeta, TemplateMap, codepoint_key,
@@ -83,13 +90,15 @@ impl Project {
         atomic_write_json(&self.root.join("project.json"), &self.meta).map_err(|e| e.to_string())
     }
 
-    /// 读取项目的 Kerning 微调表（老项目没有 kerning.json 时返回默认空表，不往目录写多余文件）。
-    pub fn load_kerning(&self) -> crate::KerningData {
-        let path = self.root.join("kerning.json");
-        if !path.exists() {
-            return crate::KerningData::default();
+    /// 读取项目的 Kerning 微调表：老项目主文件与备份都不存在时返回默认空表；
+    /// 主文件缺失或损坏但 .bak 存在时自动回退 .bak（read_json 内置）；两者都损坏时返回 Err，绝不静默返回空表覆写备份。
+    pub fn load_kerning(&self) -> Result<crate::KerningData, String> {
+        let main_p = self.root.join("kerning.json");
+        let bak_p = self.root.join("kerning.json.bak");
+        if !main_p.exists() && !bak_p.exists() {
+            return Ok(crate::KerningData::default());
         }
-        read_json(&path).unwrap_or_default()
+        read_json(&main_p)
     }
 
     /// 原子保存 Kerning 微调表（走项目统一的 .tmp -> .bak -> rename 流程）。
@@ -142,6 +151,7 @@ impl Project {
         items: Vec<ImportItem>,
         policy: ConflictPolicy,
     ) -> Result<MergeStats, String> {
+        let _guard = glyphs_write_lock();
         let mut glyphs = self.load_glyphs()?;
         let mut stats = MergeStats::default();
         // 收集被替换后不再被引用的旧 SVG，确认 JSON 写盘成功后再清理。
@@ -239,6 +249,7 @@ impl Project {
 
     /// 确保空格等无轮廓字在 `glyphs.json` 中显式登记字宽（空格不需写 SVG）。
     pub fn ensure_space_glyph(&self, advance: u16) -> Result<(), String> {
+        let _guard = glyphs_write_lock();
         let mut glyphs = self.load_glyphs()?;
         let entry = glyphs.entry(codepoint_key(' ')).or_insert_with(|| GlyphEntry {
             active_id: String::new(),
@@ -256,6 +267,7 @@ impl Project {
 
     /// 在切换选用候选时保留用户的位置、比例、字宽微调。
     pub fn set_active_candidate(&self, ch: char, candidate_id: &str) -> Result<bool, String> {
+        let _guard = glyphs_write_lock();
         let mut glyphs = self.load_glyphs()?;
         let Some(entry) = glyphs.get_mut(&codepoint_key(ch)) else { return Ok(false) };
         if !entry.candidates.iter().any(|c| c.id == candidate_id) {
@@ -274,6 +286,7 @@ impl Project {
         offset_y: Option<i16>,
         scale: Option<f32>,
     ) -> Result<bool, String> {
+        let _guard = glyphs_write_lock();
         let mut glyphs = self.load_glyphs()?;
         let Some(entry) = glyphs.get_mut(&codepoint_key(ch)) else { return Ok(false) };
         if let Some(v) = advance { entry.advance_width = v.clamp(50, 3000); }

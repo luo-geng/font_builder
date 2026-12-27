@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// 单条 Kerning 调整的允许范围（单位 font units，upm=1000 下 -300 已是非常大的收紧）。
-pub const KERNING_MIN: i16 = -300;
+/// 单条 Kerning 调整的允许范围（单位 font units：字母 auto 限制在 [-150,180]，全角标点挤压或手动上限 -600）。
+pub const KERNING_MIN: i16 = -600;
 pub const KERNING_MAX: i16 = 200;
 
 fn default_enabled() -> bool { true }

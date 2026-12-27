@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 
 /// 把 `key` 转为同目录临时文件路径（仅文件名变化，保证 rename 在同一文件系统内原子生效）。
 fn tmp_path(path: &Path) -> PathBuf {
+    // 临时文件名带进程内原子序号：防止同进程两个写入并发写同一个 <pid>.tmp 互相截断或 rename 失败
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
     path.with_file_name(name)
 }
 

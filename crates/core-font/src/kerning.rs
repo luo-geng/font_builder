@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use core_model::kerning_key;
+use core_model::{is_cjk_or_fullwidth, kerning_key};
+use core_vector::point_in_poly;
 use kurbo::{BezPath, PathEl, Point, Shape};
 
 use crate::convert::apply_adjustment;
@@ -56,30 +57,92 @@ fn slice_x_bounds(rings: &[Vec<Point>], y: f64) -> Option<(f64, f64)> {
     Some((xs[0], *xs.last().unwrap()))
 }
 
-/// 少数英文标点搭配白名单（引号、括号、句逗号与引号相邻时靠紧一点更精致）。
-/// 中文全角标点一律不在内；白名单外的标点组合不生成 Kerning。
+/// 是否属于 Kerning 估算可能用到的字符（用于在 GUI 收集阶段先过滤掉海量汉字，避免主线程读盘解析）。
+pub fn is_kern_candidate_char(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || matches!(ch, '\'' | '"' | '(' | ')' | ',' | '.' | ';' | ':' | '，' | '。' | '！' | '？' | '”' | '’')
+}
+
+/// 白名单标点搭配：英文半角引号与字母搭配、括号与斜边字母、中文全角句逗号与后弯引号的标点挤压。
+/// 弯引号 ‘’“” 在 charset 中属全角中文标点（adv=1000），因此英文撇号搭配用 ASCII ' 与 "，中文弯引号做全角标点间搭配。
 fn is_whitelisted_punct_pair(l: char, r: char) -> bool {
     let upper_slant = |c: char| matches!(c, 'A' | 'T' | 'V' | 'W' | 'Y');
-    // 字母后紧跟右弯引号/直引号
-    if matches!(l, 'A' | 'T' | 'V' | 'W' | 'Y' | 'a' | 'e' | 'o' | 'f' | 'r') && matches!(r, '\'' | '’' | '"' | '”') {
+    if matches!(l, 'A' | 'T' | 'V' | 'W' | 'Y' | 'a' | 'e' | 'o' | 'f' | 'r') && matches!(r, '\'' | '"') {
         return true;
     }
-    // 左引号后紧跟字母
-    if matches!(l, '“' | '‘') && (upper_slant(r) || matches!(r, 'a' | 'o' | 'e')) {
+    if matches!(l, '\'' | '"') && (upper_slant(r) || matches!(r, 'a' | 'o' | 'e')) {
         return true;
     }
-    // 括号与圆弧/斜边字母
     if l == '(' && (upper_slant(r) || matches!(r, 'a' | 'e' | 'o')) {
         return true;
     }
     if r == ')' && (upper_slant(l) || matches!(l, 'f' | 'j')) {
         return true;
     }
-    // 英文句逗号后紧跟引号（引号上部可压进标点上方空白）
-    if matches!(l, ',' | '.' | ';' | ':') && matches!(r, '’' | '”') {
+    // 中文全角标点挤压：全角句逗号叹问号 + 全角后弯引号
+    if matches!(l, '，' | '。' | '！' | '？') && matches!(r, '”' | '’') {
+        return true;
+    }
+    // 英文半角逗号/句号 + 英文半角引号
+    if matches!(l, ',' | '.' | ';' | ':') && matches!(r, '\'' | '"') {
         return true;
     }
     false
+}
+
+/// 线段跨立相交判定（端点刚好贴住不算穿透）
+fn seg_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
+    let cross = |o: Point, p: Point, q: Point| (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x);
+    let d1 = cross(a, b, c);
+    let d2 = cross(a, b, d);
+    let d3 = cross(c, d, a);
+    let d4 = cross(c, d, b);
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+fn shape_collides(a: &[Vec<Point>], b_shifted: &[Vec<Point>]) -> bool {
+    for ra in a {
+        for rb in b_shifted {
+            for i in 0..ra.len() {
+                let a1 = ra[i];
+                let a2 = ra[(i + 1) % ra.len()];
+                for j in 0..rb.len() {
+                    if seg_cross(a1, a2, rb[j], rb[(j + 1) % rb.len()]) { return true; }
+                }
+            }
+            if let (Some(&p0), Some(&q0)) = (ra.first(), rb.first()) {
+                if point_in_poly(p0, rb) || point_in_poly(q0, ra) { return true; }
+            }
+        }
+    }
+    false
+}
+
+/// 高低错位搭配（垂直墨迹不相交，引号嵌在左标点上方空白等）：目标是让右字左缘与左字右缘保持 target_gap 水平净空。
+/// 若按目标收紧后碰撞笔画，则回退为「最大无碰撞收紧量再退 20 单位安全边距」。
+fn target_offset_kerning(ls: &PreparedShape, rs: &PreparedShape, target_gap: f64) -> Option<i16> {
+    let l_xmax = ls.rings.iter().flat_map(|r| r.iter()).map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let r_xmin_local = rs.rings.iter().flat_map(|r| r.iter()).map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let r_xmin_init = r_xmin_local + ls.adv;
+    let cur_gap = r_xmin_init - l_xmax;
+    let k_want = (target_gap - cur_gap).round();
+    if k_want.abs() < 8.0 { return None; }
+
+    let try_shift = |d: f64| -> Vec<Vec<Point>> {
+        let dx = ls.adv - d;
+        rs.rings.iter().map(|ring| ring.iter().map(|p| Point::new(p.x + dx, p.y)).collect()).collect()
+    };
+    if k_want > 0.0 || !shape_collides(&ls.rings, &try_shift(-k_want)) {
+        let k = (k_want as i16).clamp(-600, 180);
+        return if k.abs() >= 8 { Some(k) } else { None };
+    }
+    let max_d = (-k_want + 400.0).ceil() as i32;
+    let mut last_ok = 0i32;
+    for d in (0..=max_d).step_by(4) {
+        if shape_collides(&ls.rings, &try_shift(d as f64)) { break; }
+        last_ok = d;
+    }
+    let safe_k = (last_ok - 20).max(0);
+    if safe_k >= 8 { Some(-(safe_k as i16).clamp(8, 600)) } else { None }
 }
 
 /// 基于当前选用候选经微调后的最终 em 轮廓估算推荐 Kerning（值为正=拉开，为负=收紧，单位 font units）。
@@ -88,6 +151,7 @@ pub fn auto_kern_pairs(glyphs: &[GlyphInput]) -> BTreeMap<String, i16> {
     // 预计算每个字的最终 em 轮廓（与 compile_ttf 中 apply_adjustment 完全一致）及折线环
     let mut shapes: BTreeMap<char, PreparedShape> = BTreeMap::new();
     for g in glyphs {
+        if !is_kern_candidate_char(g.ch) { continue; }
         if let Some(bez) = &g.outline {
             if bez.elements().is_empty() { continue; }
             let adv = g.advance_width.clamp(50, 32767);
@@ -110,7 +174,15 @@ pub fn auto_kern_pairs(glyphs: &[GlyphInput]) -> BTreeMap<String, i16> {
             // 取两个形状垂直墨迹范围的重叠区间：字母对自然落在主体带，高位引号对标点也自动落在引号所在高度
             let y_lo = ls.y_min.max(rs.y_min);
             let y_hi = ls.y_max.min(rs.y_max);
-            if y_hi - y_lo < 20.0 { continue; }
+            if y_hi - y_lo < 20.0 {
+                if is_whitelisted_punct_pair(l, r) {
+                    let tg = if is_cjk_or_fullwidth(l) { 50.0 } else { 45.0 };
+                    if let Some(k) = target_offset_kerning(ls, rs, tg) {
+                        out.insert(kerning_key(l, r), k);
+                    }
+                }
+                continue;
+            }
             let mut gaps: Vec<f64> = Vec::new();
             for i in 1..=SAMPLE_ROWS {
                 let y = y_lo + (y_hi - y_lo) * (i as f64 / (SAMPLE_ROWS as f64 + 1.0));
@@ -118,7 +190,15 @@ pub fn auto_kern_pairs(glyphs: &[GlyphInput]) -> BTreeMap<String, i16> {
                     gaps.push((r_left + ls.adv) - l_right);
                 }
             }
-            if gaps.len() < 3 { continue; }
+            if gaps.len() < 3 {
+                if is_whitelisted_punct_pair(l, r) {
+                    let tg = if is_cjk_or_fullwidth(l) { 50.0 } else { 45.0 };
+                    if let Some(k) = target_offset_kerning(ls, rs, tg) {
+                        out.insert(kerning_key(l, r), k);
+                    }
+                }
+                continue;
+            }
             gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let g_med = gaps[gaps.len() / 2]; // 中位数抗个别凸出笔端干扰
             let min_gap = gaps[0];           // 最紧的一行间隙决定最多能收紧多少而不撞笔画

@@ -35,15 +35,16 @@
    - 框内三条 `#D8F6FA`（R=216，宽 0.25mm）线：76% 横线 = 基线（映射 `y=0`），50% 横线与 50% 竖线仅供书写参考。**定位靠四角黑块、识别靠页脚 QR、切格靠固定几何内缩 5.5%，均不读这三条线**。**严禁纯青 `#00FFFF`（R=0 会变黑线）**。
    - 格内用 R 通道阈值 `R < local_bg_R × 0.72`（`local_bg_R` 取 85 分位数）：浅青比值 ≈0.85–0.90 判白消失，黑/蓝黑/铅笔/纯蓝墨水判墨。定位块与 QR 用亮度灰度图。
    - **使用边界（README 与界面提示必写）**：红/橙/粉色笔 R 高会被滤掉，禁用；1-bit 黑白扫描会把浅青线打成脏线（面积超 `despeckle_mask` 5px² 去噪阈值会混入字），限 24-bit 彩色或 8-bit 灰度 300–600 DPI。
-   - **单字拍照落位**：照片紧框裁剪会抹掉绝对大小，`vectorize_photo_mask` 只做中性等比映射，`photo_initial_layout(ch, neutral_bez)` 按**用户输入字符**类别定初始字高与底边（汉字 760 底 0；`.` 85 底 0；小写 x 高 460 底 0；`g/p/q/y` 总高 660 底 -190；逗号 95 底 -70；引号顶挂等），落位直接写进基准轮廓 `placed_bez`（严禁拉满统一字高）。校样滑块初值 `scale=1.0`（避开 entry.scale 0.2..3.0 钳制），预览与提交共用 `current_final_bez` 现场按输入字符算，不依赖 render 副作用。
-3. **字宽 advance_width**：汉字与全角标点 `1000`（居中）；半角按墨迹宽 + 边距计算；`U+0020` 空格无轮廓但 `advance_width=500`。全角 `，`（U+FF0C）与半角 `,`（U+002C）独立建条目绝不混同。
+   - **单字拍照落位**：照片紧框裁剪会抹掉绝对大小，`vectorize_photo_mask` 只做中性等比映射，`photo_initial_layout(ch, neutral_bez)` 按**用户输入字符**类别定初始字高与底边（汉字 760 底 0；`.` 85 底 0；小写 x 高 460 底 0；`g/p/q/y` 总高 660 底 -190；逗号 95 底 -70；引号顶挂等），落位直接写进基准轮廓 `placed_bez`（严禁拉满统一字高）。校样滑块初值 `scale=1.0`（避开 entry.scale 0.2..3.0 钳制），预览与提交共用 `current_final_bez` 现场按输入字符算（大小/位置相对 `adv_rec` 基准框缩放，字间距改为 `adv_s` 时平移 `(adv_s-adv_rec)/2` 居中），返回值即滑块值，不依赖 render 副作用、不回写滑块。
+3. **字宽 advance_width**：汉字与全角标点 `1000`（居中）；半角按墨迹宽 + 边距（左右各 45）计算；`U+0020` 空格无轮廓 `advance_width=500`，`U+3000` 全角空格无轮廓默认 `1000`。全角范围以 `is_cjk_or_fullwidth` 为准（含 `—`、`…`、弯引号、`·`）；`…` 按目标宽 860 落位，全角字最大墨迹宽限 880 防超宽压邻字。全角 `，`（U+FF0C）与半角 `,`（U+002C）独立建条目绝不混同。
 4. **模板安全几何（单测断言）**：A4 `210×297mm`；四角定位块外缘距纸边 `>= 12mm` 且与书写框黑线净距不相连；提示条净高 `>= 4.5mm`（框内除浅青线外全空）；相邻框净间距 `>= 2.5mm`；页脚 QR 边长 `>= 20mm`、静区 `>= 2mm`，印可读 `page_id` 与页序。预设参数以 `preset.rs` 常量为准：`pen_a4` 8×9（`prompt_em_mm=4.6`）、`brush_a4` 4×5（6.0）、`patch_a4` 5×6（5.0）。
 
 ## 4. 零 OCR 映射、不可变 ID 与增量存储
 
 - **页 ID 与 QR**：`page_id` 形如 `H1-20261226-<proj4>-<seq3>`；QR 编码 `HF1|<proj8>|<page_id>`。导入先比对 `proj8` 与当前项目 `project_id` 前缀（不符判为其他项目的纸拒绝合并），`template_map.json` 找不到 `page_id` 明确报错不猜测。
 - **追加不覆盖**：`template_map.json` 已有 `page_id` 永不改删；补字生成新 `page_id`。
-- **原子持久化**：JSON 写入统一「写同目录 `.tmp` → 旧文件复制 `.bak` → `rename` 原子替换」。
+- **原子持久化**：JSON 写入统一「写同目录带进程内原子序号的 `.tmp` → 旧文件复制 `.bak` → `rename` 原子替换」；`glyphs.json` 所有读-改-写入口（`merge_glyphs`/`ensure_space_glyph`/`set_active_candidate`/`update_adjustment`）必须在 `GLYPHS_WRITE_LOCK` 内串行。
+- **扫描方向自校正与内存上限**：纸放颠倒/侧放（90°/180°/270°）时依次旋转源页尝试定位，只在**页脚邻域**（`cx_mm∈[16,76]`、`cy_mm∈[245,295]`）解出合法 `HF1` QR 才认定正立并切格，找不到明确报错拒绝；多页分析用最多 4 线程的有界 rayon 池按值消费 `RenderedPage` 逐页早释放 RGB 缓冲。
 - **项目目录结构**：
   ```text
   <project>/
@@ -60,7 +61,7 @@
   - 扫描导入默认 **Keep as Candidate**（可选 Overwrite / Skip），不默认覆盖用户成果。
   - 拍照补字收进：合并新候选后 `set_active_candidate` **立即显示新写法**，旧候选完整保留可切回。
   - 每个候选记 `source_pdf_sha256` 与 `page_id`；同源重复导入自动跳过。`advance_width/offset_x/offset_y/scale` 是**字符级共享参数**：拍照存 `placed_bez` 原始 SVG、校样滑块写 `update_adjustment`（已有 entry 的非默认 `scale/offset` 用逆仿射抵消保持旧候选与 TTF 一致），切换 `active_id` 保留这些参数。
-  - **Kerning 存储规则**：独立存 `kerning.json`（绝不塞进以 `"U+XXXX"` 为键的 `glyphs.json`），key 用 `"U+XXXX U+XXXX"` 单空格分隔（禁逗号分隔防英文逗号本身入对歧义）；`auto` 与 `manual` 两层，`manual` 覆盖 `auto`（含 `manual=0` 明确归零），重算推荐只刷新 `auto` 不冲手动值；`enabled=false` 时不生效。老项目无 `kerning.json` 时 `load_kerning` 返回默认空表且不主动写文件。
+  - **Kerning 存储规则**：独立存 `kerning.json`（绝不塞进以 `"U+XXXX"` 为键的 `glyphs.json`），key 用 `"U+XXXX U+XXXX"` 单空格分隔（禁逗号分隔防英文逗号本身入对歧义）；`auto` 与 `manual` 两层，`manual` 覆盖 `auto`（含 `manual=0` 明确归零），重算推荐只刷新 `auto` 不冲手动值；`enabled=false` 时不生效。老项目无 `kerning.json` 时 `load_kerning` 返回 `Ok(默认空表)` 且不主动写文件；文件损坏先回退 `.bak`，主备皆坏返回 `Err` 防覆盖备份。界面改 Kerning 走原子副本 `save_kerning` 成功后才更新内存 `self.kerning` 并递增 `kerning_rev`。
 
 ## 5. TTF 编译硬性规则
 
@@ -68,9 +69,10 @@
 - **坐标翻转**：SVG Y 向下转 TrueType Y 向上，固定字身映射定 `y=0` 基线，四舍五入 `i16` 并做范围钳制/报错。
 - **二次曲线**：`kurbo` 三次转二次后相邻 off-curve 之间插隐含 on-curve 中点；on-curve 点设 `FLAG_ON_CURVE`。
 - **非零环绕方向**：外轮廓与内孔方向相反，保证 `o`/`口`/`日` 空心（测试用非零环绕点内判定验字腔中心）。
+- **恢复默认语义**：`reset_adjust_for` 先把当前最终轮廓烘焙回选用候选 SVG 再清零 `scale/offset`（保持屏幕看到的形状不变、不撤旧参数出错），自然字宽全角 1000、半角 `墨迹宽 + 90`（不硬压 500）。
 - **表完整性**：`cmap`（format 4 + 12）、`glyf`、`loca`、`hmtx`、`hhea`、`head`、`maxp`、`name`、`OS/2`（`fsType = 0`）、`post`（format 3）。`name` 含 `(3,1)` UTF-16BE 与 `(1,0)` 记录（中英文家族名、无空格 ASCII PS 名）。`hhea` 与 `OS/2` typo/win ascender/descender 合理一致防 Windows 裁切。
 - **Kerning 表（`GPOS`）**：英文字偶距用 **OpenType `GPOS`**（不用老式 `kern` 表，Mac CoreText 优先/只认 GPOS）：`kern` feature、`PairPos` format 1、脚本 `DFLT` + `latn`（升序，`LangSys` `required_feature_index=0xFFFF`）；调整量放左字 `valueRecord1.x_advance`（后续字整体平移不错位），`valueRecord2` 全空 format 0；`PairSet` 按 `second_glyph` 升序、`pair_sets` 顺序与 `Coverage` 一致；无有效非零对时不写 `GPOS`；绝不改 `hmtx` 字宽。测试用 HarfBuzz `hb-shape`（本机已装，对比开 kern 与 `--features=-kern` 的 `x_advance`）验证真实排版生效。
-- **自动 Kerning 估算**：`core_font::auto_kern_pairs` 按各字经 `apply_adjustment` 后的最终 em 轮廓，在左右字垂直墨迹重叠高度区间均匀采 8 条横线量共同有墨行的间隙中位数求收紧量，并约束最紧行重叠不超 15 units；只做 ASCII 字母对与白名单英文标点搭配，全角中文不做；界面入口在「看字导出」打字条右侧「英文间距微调」（不加第 5 步），打字预览 `render_typing_strip` 与 TTF `GPOS` 同步生效。
+- **自动 Kerning 估算**：`core_font::auto_kern_pairs` 按各字经 `apply_adjustment` 后的最终 em 轮廓，在左右字垂直墨迹重叠高度区间均匀采 8 条横线量共同有墨行的间隙中位数求收紧量，并约束最紧行重叠不超 15 units；只做 ASCII 字母对白名单标点搭配（ASCII 撇号引号与字母、圆括号、全角句逗号叹问号 `，。！？` 与弯引号 `”’` 的中文挤压；高低错位搭配按「左字右缘到右字左缘目标水平净空」计算，全角目标 50、半角 45）；只计算已收集目标字符涉及的对；界面入口在「看字导出」打字条右侧「英文间距微调」（不加第 5 步），打字预览 `render_typing_strip` 与 TTF `GPOS` 同步生效。
 
 ## 6. 工作区 Crate 划分
 
@@ -78,8 +80,8 @@
 - `core-template`：预设几何、字表、页 ID/QR、`prompt_font` 本机字体读取、PDF 生成（轮廓矢量 + 逐字回退）。
 - `core-vision`：`hayro` 光栅化、四角定位与单应 warp、`rqrr`、R 通道二值化去噪、切格、单图二值化。
 - `core-vector`：visioncortex 轮廓 → 固定映射（扫描）或中性映射 + `photo_initial_layout`（拍照）→ SVG / `BezPath`。
-- `core-font`：路径转二次 → `write-fonts` 组装 TTF、动态字宽、轮廓预览数据（`apply_adjustment` 为预览与编译共用的变换函数）。
-- `app-gui`：`gpui-kit = "=1.1.0"` 桌面应用（`photo_sheet.rs` 校样面板、`prompt_font_ui.rs` 提示字体选择面板）。
+- `core-font`：路径转二次 → `write-fonts` 组装 TTF（`gpos.rs` 组 GPOS）、`kerning.rs` 自动 Kerning 估算、动态字宽、`apply_adjustment`（预览与编译共用的变换函数）。
+- `app-gui`：`gpui-kit = "=1.1.0"` 桌面应用（`photo_sheet.rs` 校样面板、`prompt_font_ui.rs` 提示字体选择面板、`kerning_ui.rs` 字偶距面板、`lru.rs` `LruMap` 有界淘汰缓存）。
 
 ## 7. UI 视觉规范（写 UI 前重读）
 
@@ -112,6 +114,7 @@
 - 后台任务走 `cx.background_executor().spawn` + 前台 `cx.spawn` await（禁自起 `std::thread::spawn` + oneshot 桥，无头测试会跨线程 panic）。`spawn_bg` 回调无 `&mut Window`，建 `InputState`/`SliderState` 放 `pending_*` 字段由 `render` 开头消费。
 - 无头测试 `wait_for` 里用 `|w, app| { w.render_frame(app); ... }` 推进渲染，谓词内勿再借用外部 `cx`；测试点「新建」前必须设 `save_dir` 到临时目录（严禁写真实 HOME）。
 - 强引用 `Entity::update` / `AsyncApp::update` 返回闭包结果（不返回 `Result`，勿乱接 `.ok()`）。`with_animation` 的 id 即状态键（同 id 不重启，换图重播把 sha 前几位拼进 id）。
+- 覆盖层/模态框最外层背板加 `.occlude()` 防点击穿透；网格缩略图只在 `uniform_list` 可见行闭包内经 `weak.update` 按需生成（不在外层循环全量生成）；缓存用 `LruMap` 满容量只淘汰最久未用项，不整表 clear。
 - `RgbaImage` 合成必须更新 alpha（预乘 BGRA 转换前提）；打字条 em 映射乘像素缩放系数。网格缩略图 LRU ≤1500、检查器/打字条按参数缓存，不每帧重画。手机照片先缩到最长边 1200 再二值化矢量化。
 
 ### 打包脚本与产物格式（本地与 CI 共用脚本，不交叉打包）

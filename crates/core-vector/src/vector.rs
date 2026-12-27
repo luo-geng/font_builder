@@ -113,7 +113,7 @@ pub fn photo_initial_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
     if w <= 0.0 || h <= 0.0 {
         return (neutral_bez.clone(), default_advance_fallback(ch));
     }
-    let is_zh_punct = matches!(ch as u32, 0x3000..=0x303F | 0xFF01..=0xFF65);
+    let is_zh_punct = matches!(ch as u32, 0x3000..=0x303F | 0xFF01..=0xFF65) || matches!(ch, '\u{2014}' | '\u{2026}' | '\u{2018}'..='\u{201D}' | '\u{00B7}');
     let cjk_ideograph_like = is_cjk_or_fullwidth(ch) && !is_zh_punct;
     let (target_h, y_bottom): (f64, f64) = if cjk_ideograph_like {
         (760.0, 0.0)
@@ -142,7 +142,21 @@ pub fn photo_initial_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
         (560.0, 0.0)
     };
 
-    let s = (target_h / h).clamp(0.01, 50.0);
+    // 中文省略号是一排横列小点，必须按目标宽度缩放（不能按小点高度放大成巨型墨团），放在基线上方约 110~190 位置
+    if ch == '\u{2026}' {
+        let s = (860.0 / w).clamp(0.01, 50.0);
+        let cx = (bb.min_x() + bb.max_x()) / 2.0;
+        let ty = 110.0 - bb.min_y() * s;
+        let mut placed = neutral_bez.clone();
+        placed.apply_affine(Affine::new([s, 0.0, 0.0, s, 500.0 - cx * s, ty]));
+        return (placed, 1000);
+    }
+
+    let mut s = (target_h / h).clamp(0.01, 50.0);
+    // 全角最大宽度保护：极扁字（如长横画「一」）按高度放大时限制墨迹宽度 <=880，绝不超出 1000 字宽压邻字
+    if is_cjk_or_fullwidth(ch) {
+        s = s.min(880.0 / w);
+    }
     let (adv, tx) = if is_cjk_or_fullwidth(ch) {
         let cx = (bb.min_x() + bb.max_x()) / 2.0;
         (1000u16, 500.0 - cx * s)

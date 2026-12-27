@@ -18,6 +18,12 @@ impl RenderedPage {
             .expect("RenderedPage rgb 长度与尺寸不匹配")
     }
 
+    /// 消费所有权把内部 RGB Vec 直接交给 RgbImage（零深拷贝），供按值并行分析使用。
+    pub fn into_rgb_image(self) -> RgbImage {
+        RgbImage::from_raw(self.width, self.height, self.rgb)
+            .expect("RenderedPage rgb 长度与尺寸不匹配")
+    }
+
     pub fn to_gray_image(&self) -> image::GrayImage {
         let mut g = image::GrayImage::new(self.width, self.height);
         for (i, px) in g.pixels_mut().enumerate() {

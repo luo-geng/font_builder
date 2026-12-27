@@ -283,10 +283,12 @@ pub fn render_typing_strip(
             if let Some(bez) = bez_opt {
                 let user = core_font::apply_adjustment(bez, *adv, *sc, *ox, *oy);
                 // 直接在局部方形小块光栅化再贴图，更快且无跨字叠影
-                let patch_s = (1000.0 * scale_k).ceil() as u32 + 16;
-                let base_in_patch = patch_s as f64 - 12.0 * scale_k;
+                // 局部掩码宽高分离：基线下方留足 260 单位下伸空间（覆盖 g/y/p/q/j 下伸圈与逗号尾巴），不再在基线下 12 单位处切断
+                let pw = (1000.0 * scale_k).ceil() as u32 + 16;
+                let ph = (1150.0 * scale_k).ceil() as u32 + 16;
+                let base_in_patch = ph as f64 - 260.0 * scale_k - 8.0;
                 let local = map_elements(&user, &|p| Point::new(8.0 + p.x * scale_k, base_in_patch - p.y * scale_k));
-                let mask = render_bez_mask(&local, Affine::IDENTITY, patch_s, patch_s);
+                let mask = render_bez_mask(&local, Affine::IDENTITY, pw, ph);
                 let dst_x = (x_cursor - 8.0).round() as i32;
                 let dst_y = (base_y - base_in_patch).round() as i32;
                 blit_mask(&mut buf, &mask, dst_x, dst_y, [0x1E, 0x2A, 0x32], 1.0);

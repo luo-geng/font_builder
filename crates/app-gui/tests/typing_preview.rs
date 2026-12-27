@@ -80,3 +80,25 @@ impl BezierFactory {
         std::sync::Arc::new(b)
     }
 }
+
+/// 回归测试：打字预览里低于基线的下伸笔画（g/y 下伸到 y=-190）必须画在基线下方，不能被局部掩码裁掉。
+#[test]
+fn typing_strip_keeps_descenders_below_baseline() {
+    let mut bez = kurbo::BezPath::new();
+    // 模拟小写主体 [0..460] + 下伸圈 [-190..0]
+    bez.move_to((40.0, 0.0)); bez.line_to((360.0, 0.0)); bez.line_to((360.0, 460.0)); bez.line_to((40.0, 460.0)); bez.close_path();
+    bez.move_to((40.0, 0.0)); bez.line_to((360.0, 0.0)); bez.line_to((180.0, -190.0)); bez.close_path();
+    let items = vec![('g', Some(std::sync::Arc::new(bez)), 460u16, 0i16, 0i16, 1.0f32)];
+    let (img, missing) = render_typing_strip(&items, &std::collections::BTreeMap::new(), 400);
+    assert!(missing.is_empty());
+    let scale_k = 0.12f64; // 单字总 em 按 1000 计，one_line_k 上限 0.12
+    let baseline_y = (12.0 + 820.0 * scale_k).round() as u32;
+    let mut below_ink = 0usize;
+    for y in (baseline_y + 5)..img.height() {
+        for x in 0..img.width() {
+            if img.get_pixel(x, y).0[0] < 240 { below_ink += 1; }
+        }
+    }
+    assert!(below_ink > 20, "基线（y={baseline_y}）下方 5px 以外必须有下伸墨迹（预期延伸至 y≈{}），实测 {below_ink} 像素",
+        baseline_y as f64 + 190.0 * scale_k);
+}

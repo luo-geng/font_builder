@@ -164,7 +164,7 @@ fn kerning_keys_and_persistence_work_without_colliding_on_commas() {
     let project = new_project(tmp.path());
     // 老项目无 kerning.json 时不生成文件、返回默认空表
     assert!(!project.root.join("kerning.json").exists());
-    let loaded0 = project.load_kerning();
+    let loaded0 = project.load_kerning().unwrap();
     assert!(loaded0.enabled && loaded0.auto.is_empty() && loaded0.manual.is_empty());
     assert!(!project.root.join("kerning.json").exists(), "只读加载不应主动创建文件");
 
@@ -175,7 +175,7 @@ fn kerning_keys_and_persistence_work_without_colliding_on_commas() {
     d.manual.insert(kerning_key('A', 'V'), 0);   // 手动归零覆盖自动非零
     project.save_kerning(&d).unwrap();
     assert!(project.root.join("kerning.json.bak").exists() == false, "首次写入没有旧文件可备份");
-    let loaded = project.load_kerning();
+    let loaded = project.load_kerning().unwrap();
     assert_eq!(loaded, d);
     let eff = loaded.effective_char_pairs();
     assert_eq!(eff.get(&('T', 'o')), Some(&-20));
@@ -186,4 +186,74 @@ fn kerning_keys_and_persistence_work_without_colliding_on_commas() {
     // 第二次保存触发 .bak 原子备份存在
     project.save_kerning(&loaded).unwrap();
     assert!(project.root.join("kerning.json.bak").exists());
+}
+
+#[test]
+fn kerning_load_recovers_from_bak_and_errors_when_both_corrupt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = new_project(tmp.path());
+    let mut d = core_model::KerningData::default();
+    d.manual.insert(kerning_key_pub('T', 'o'), -75);
+    project.save_kerning(&d).unwrap();
+    project.save_kerning(&d).unwrap(); // 第二次写生成含数据的 .bak
+
+    // 模拟主文件被云同步删掉、只剩 .bak：必须恢复 .bak 的 50 组式手动值，而不是空默认表
+    std::fs::remove_file(project.root.join("kerning.json")).unwrap();
+    let recovered = project.load_kerning().unwrap();
+    assert_eq!(recovered.manual.get(&kerning_key_pub('T', 'o')), Some(&-75));
+
+    // 主文件与 .bak 都损坏时必须返回 Err（调用方据此报错不落盘空表毁掉备份）
+    std::fs::write(project.root.join("kerning.json"), b"{broken").unwrap();
+    std::fs::write(project.root.join("kerning.json.bak"), b"{broken too").unwrap();
+    assert!(project.load_kerning().is_err(), "主备皆损坏时应返回 Err 而不是默认空表");
+}
+
+fn kerning_key_pub(a: char, b: char) -> String { core_model::kerning_key(a, b) }
+
+#[test]
+fn concurrent_glyphs_read_modify_write_never_loses_entries_or_corrupts_json() {
+    use std::sync::{Arc, Barrier};
+    let tmp = tempfile::tempdir().unwrap();
+    let project = new_project(tmp.path());
+    let svg = "<svg><path d=\"M50 0L350 0L350 500L50 500Z\"/></svg>".to_string();
+
+    // 8 个线程同时写不同的字（读-改-写 glyphs.json），若不加互斥锁会互相覆盖丢条目
+    let chars: Vec<char> = "ABCDEFGH".chars().collect();
+    let barrier = Arc::new(Barrier::new(chars.len()));
+    let handles: Vec<_> = chars.iter().enumerate().map(|(i, &ch)| {
+        let p = project.clone();
+        let svg = svg.clone();
+        let b = barrier.clone();
+        std::thread::spawn(move || {
+            b.wait();
+            p.merge_glyphs(vec![core_model::ImportItem {
+                ch, svg,
+                source_pdf_sha256: format!("sha-conc-{i}"), page_id: format!("CONC-{i}"),
+                preset_id: "test".into(), default_advance: 500,
+            }], ConflictPolicy::KeepAsCandidate).unwrap();
+        })
+    }).collect();
+    for h in handles { h.join().unwrap(); }
+
+    // 再并发对 8 个不同字符反复改 advance_width，验证读-改-写互不丢更新
+    let barrier2 = Arc::new(Barrier::new(chars.len()));
+    let handles2: Vec<_> = chars.iter().enumerate().map(|(i, &ch)| {
+        let p = project.clone();
+        let b = barrier2.clone();
+        std::thread::spawn(move || {
+            b.wait();
+            for round in 0..5 {
+                let adv = 400 + (i as u16) * 30 + round;
+                p.update_adjustment(ch, Some(adv), None, None, None).unwrap();
+            }
+        })
+    }).collect();
+    for h in handles2 { h.join().unwrap(); }
+
+    let map = project.load_glyphs().expect("并发写后 glyphs.json 必须是合法 JSON");
+    assert_eq!(map.len(), 8, "并发 merge 后 8 个字一个都不能丢");
+    for (i, &ch) in chars.iter().enumerate() {
+        let e = map.get(&core_model::codepoint_key(ch)).unwrap_or_else(|| panic!("缺字 {ch}"));
+        assert_eq!(e.advance_width, 400 + (i as u16) * 30 + 4, "并发 update_adjustment 后 {ch} 的字宽不能是别的线程覆盖的值");
+    }
 }

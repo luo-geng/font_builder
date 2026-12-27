@@ -59,21 +59,10 @@ impl StudioApp {
                 if target_count > 0 { format!(" / 目标 {target_count}") } else { String::new() }, filtered.len())));
 
         let cols = if self.selected_char.is_some() { 5 } else { 8 };
-        let mut cells_ui: Vec<CellUi> = Vec::with_capacity(filtered.len());
-        for ch in &filtered {
-            let done = crate::logic::char_is_done(&self.glyphs, *ch);
-            let multi = self.glyphs.get(&codepoint_key(*ch)).map(|e| e.candidates.len() > 1).unwrap_or(false);
-            let selected = self.selected_char == Some(*ch);
-            let thumb = if done {
-                self.glyph_thumb(*ch, cx).unwrap_or_else(|| self.missing_thumb(*ch))
-            } else {
-                self.missing_thumb(*ch)
-            };
-            cells_ui.push(CellUi { ch: *ch, done, multi, selected, just_added: self.just_added_char == Some(*ch), thumb });
-        }
-        let mut rows: Vec<Vec<CellUi>> = Vec::new();
-        for chunk in cells_ui.chunks(cols) { rows.push(chunk.to_vec()); }
-        let row_count = rows.len();
+        // 只分块保存字符（纯文本不生成图像）；缩略图生成放进 uniform_list 闭包里按可见行按需执行，
+        // 避免字库几千字时每帧为不可见行解析 SVG 并触发缓存抖动。
+        let row_chunks: Vec<Vec<char>> = filtered.chunks(cols).map(|c| c.to_vec()).collect();
+        let row_count = row_chunks.len();
         let weak = cx.weak_entity();
 
         let grid: AnyElement = if self.project.is_none() {
@@ -87,45 +76,65 @@ impl StudioApp {
         } else {
             div().flex_1().min_h(px(140.)).bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p_2()
                 .child(
-                    uniform_list("glyph-uniform-list", row_count, move |range: Range<usize>, _w: &mut Window, _cx: &mut App| -> Vec<AnyElement> {
-                        let mut out = Vec::new();
-                        for r in range {
-                            if let Some(cells) = rows.get(r) {
-                                let mut row = div().flex().gap_2().items_center().w_full().h(px(104.));
-                                for c in cells {
-                                    let ch = c.ch;
-                                    let weak = weak.clone();
-                                    let border_hex = if c.selected { PINE } else { crate::theme::RULE };
-                                    let mut card = div()
-                                        .id(SharedString::from(format!("glyph-cell-{:04X}", ch as u32)))
-                                        .w(px(88.)).h(px(94.)).cursor_pointer()
-                                        .bg(rgb(SHEET)).rounded_sm().border_1()
-                                        .border_color(rgb(border_hex))
-                                        .flex().items_center().justify_center()
-                                        .child(img(c.thumb.clone()).w(px(82.)).h(px(82.)))
-                                        .on_click(move |_, window, app| {
-                                            let _ = weak.update(app, |this, cx| this.select_char(ch, window, cx));
-                                        });
-                                    if c.just_added {
-                                        // 定位回执：刚收进的新字格外圈松绿细框 900ms 渐隐，告诉你字收到哪了（只动透明度）
-                                        let hl = div().w(px(88.)).h(px(94.)).rounded_sm().border_2().border_color(rgb(PINE))
-                                            .with_animation(
-                                                SharedString::from(format!("cell-just-added-{:04X}", ch as u32)),
-                                                Animation::new(std::time::Duration::from_millis(900)).with_easing(ease_in_out),
-                                                |el: Div, d: f32| el.opacity(1.0 - d),
-                                            );
-                                        card = card.child(div().absolute().top(px(-2.)).left(px(-2.)).child(hl));
+                    uniform_list("glyph-uniform-list", row_count, move |range: Range<usize>, _w: &mut Window, app: &mut App| -> Vec<AnyElement> {
+                        // 只对当前可见行生成缩略图（经真 LRU 缓存命中则直接复用）
+                        let cells_per_rows = weak.update(app, |this, app_cx| {
+                            let mut out_rows: Vec<Vec<CellUi>> = Vec::new();
+                            for r in range.clone() {
+                                if let Some(chars) = row_chunks.get(r) {
+                                    let mut cells = Vec::with_capacity(chars.len());
+                                    for &ch in chars {
+                                        let done = crate::logic::char_is_done(&this.glyphs, ch);
+                                        let multi = this.glyphs.get(&codepoint_key(ch)).map(|e| e.candidates.len() > 1).unwrap_or(false);
+                                        let selected = this.selected_char == Some(ch);
+                                        let just_added = this.just_added_char == Some(ch);
+                                        let thumb = if done {
+                                            this.glyph_thumb(ch, app_cx).unwrap_or_else(|| this.missing_thumb(ch))
+                                        } else {
+                                            this.missing_thumb(ch)
+                                        };
+                                        cells.push(CellUi { ch, done, multi, selected, just_added, thumb });
                                     }
-                                    if c.multi {
-                                        card = card.child(div().absolute().top(px(5.)).right(px(5.)).w(px(7.)).h(px(7.)).rounded_full().bg(rgb(PINE)));
-                                    }
-                                    if !c.done {
-                                        card = card.child(div().absolute().bottom(px(3.)).right(px(5.)).text_size(px(11.)).text_color(rgb(MUTED)).child("缺"));
-                                    }
-                                    row = row.child(card);
+                                    out_rows.push(cells);
                                 }
-                                out.push(row.into_any_element());
                             }
+                            out_rows
+                        }).unwrap_or_default();
+                        let mut out = Vec::new();
+                        for cells in cells_per_rows {
+                            let mut row = div().flex().gap_2().items_center().w_full().h(px(104.));
+                            for c in cells {
+                                let ch = c.ch;
+                                let weak = weak.clone();
+                                let border_hex = if c.selected { PINE } else { crate::theme::RULE };
+                                let mut card = div()
+                                    .id(SharedString::from(format!("glyph-cell-{:04X}", ch as u32)))
+                                    .w(px(88.)).h(px(94.)).cursor_pointer()
+                                    .bg(rgb(SHEET)).rounded_sm().border_1()
+                                    .border_color(rgb(border_hex))
+                                    .flex().items_center().justify_center()
+                                    .child(img(c.thumb.clone()).w(px(82.)).h(px(82.)))
+                                    .on_click(move |_, window, app| {
+                                        let _ = weak.update(app, |this, cx| this.select_char(ch, window, cx));
+                                    });
+                                if c.just_added {
+                                    let hl = div().w(px(88.)).h(px(94.)).rounded_sm().border_2().border_color(rgb(PINE))
+                                        .with_animation(
+                                            SharedString::from(format!("cell-just-added-{:04X}", ch as u32)),
+                                            Animation::new(std::time::Duration::from_millis(900)).with_easing(ease_in_out),
+                                            |el: Div, d: f32| el.opacity(1.0 - d),
+                                        );
+                                    card = card.child(div().absolute().top(px(-2.)).left(px(-2.)).child(hl));
+                                }
+                                if c.multi {
+                                    card = card.child(div().absolute().top(px(5.)).right(px(5.)).w(px(7.)).h(px(7.)).rounded_full().bg(rgb(PINE)));
+                                }
+                                if !c.done {
+                                    card = card.child(div().absolute().bottom(px(3.)).right(px(5.)).text_size(px(11.)).text_color(rgb(MUTED)).child("缺"));
+                                }
+                                row = row.child(card);
+                            }
+                            out.push(row.into_any_element());
                         }
                         out
                     }).size_full(),

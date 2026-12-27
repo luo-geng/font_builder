@@ -7,6 +7,7 @@ mod page_import;
 mod page_library;
 mod page_name;
 pub mod kerning_ui;
+mod lru;
 pub mod photo_sheet;
 pub mod prompt_font_ui;
 pub mod render_img;
@@ -209,6 +210,7 @@ impl Render for StudioApp {
 fn modal_backdrop(_id: &str, card_content: AnyElement) -> AnyElement {
     div()
         .id("modal-backdrop")
+        .occlude()
         .absolute().inset_0()
         .bg(gpui_kit::rgba(0x1E2A3255))
         .flex().items_center().justify_center()
@@ -223,6 +225,7 @@ fn modal_backdrop(_id: &str, card_content: AnyElement) -> AnyElement {
 /// 自带卡片样式的宽面板覆盖层容器（只做半透明背板与居中，不限制卡片宽度）。
 pub(crate) fn overlay_center(card_content: AnyElement) -> AnyElement {
     div()
+        .occlude()
         .absolute().inset_0()
         .bg(gpui_kit::rgba(0x1E2A3255))
         .flex().items_center().justify_center()

@@ -1,5 +1,5 @@
 use image::{GrayImage, Luma};
-use kurbo::{Affine, Shape};
+use kurbo::{Affine, BezPath, Shape};
 use core_template::get_preset;
 use core_vector::{render_bez_mask, svg_to_bez, vectorize_cell};
 
@@ -170,4 +170,19 @@ fn photo_initial_layout_keeps_proportions_and_baseline_per_char() {
     assert_eq!(adv_fw, 1000);
     assert!(adv_hw < 400, "半角逗号字宽应远小于全角 1000，实测 {adv_hw}");
     assert!(p_hw.bounding_box().height() < 130.0 && p_fw.bounding_box().height() < 130.0, "逗号不能被拉成汉字高度");
+}
+
+#[test]
+fn photo_layout_wide_ellipsis_dash_and_flat_stroke_never_overflow_fullwidth() {
+    use core_vector::photo_initial_layout;
+    // 构造极扁长横（模拟手写「一」或「—」）与宽点阵省略号中性轮廓
+    let mut flat = BezPath::new();
+    flat.move_to((0.0, 0.0)); flat.line_to((900.0, 0.0)); flat.line_to((900.0, 35.0)); flat.line_to((0.0, 35.0)); flat.close_path();
+    for ch in ['一', '—', '…'] {
+        let (placed, adv) = photo_initial_layout(ch, &flat);
+        let b = placed.bounding_box();
+        assert_eq!(adv, 1000, "{ch} 应为全角 1000 字宽，实际 {adv}");
+        assert!(b.width() <= 880.5, "{ch} 缩放后墨迹宽({})不得超过全角字宽保护上限 880", b.width());
+        assert!(b.height() < 200.0, "{ch} 高度({})不应被当成汉字拉成 760", b.height());
+    }
 }

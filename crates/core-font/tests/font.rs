@@ -105,6 +105,11 @@ fn ttf_structure_cmap_names_notdef_and_hollow_counters() {
     assert_eq!(face.glyph_hor_advance(gid_sp).unwrap(), 500);
     assert!(face.glyph_bounding_box(gid_sp).is_none(), "空格必须是无轮廓字形");
     assert_eq!(face.glyph_hor_advance(face.glyph_index('中').unwrap()).unwrap(), 1000);
+    // 全角空格 U+3000 有非 .notdef GID、字宽 1000 且无轮廓
+    let gid_fw_sp = face.glyph_index('\u{3000}').expect("全角空格 U+3000 必须在 cmap 中");
+    assert_ne!(gid_fw_sp.0, 0);
+    assert_eq!(face.glyph_hor_advance(gid_fw_sp).unwrap(), 1000);
+    assert!(face.glyph_bounding_box(gid_fw_sp).is_none(), "全角空格必须无轮廓");
 
     // name 表含中文家族名与英文家族名
     let names: Vec<String> = face.names().into_iter().filter_map(|n| n.to_string()).collect();

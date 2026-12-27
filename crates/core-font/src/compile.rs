@@ -97,6 +97,10 @@ pub fn compile_ttf(
     sorted.entry(' ' as u32).or_insert(GlyphInput {
         ch: ' ', outline: None, advance_width: 500, offset_x: 0, offset_y: 0, scale: 1.0,
     });
+    // 全角空格 U+3000 无轮廓但必须有 1000 字宽映射（中文缩进常用，缺失会在排版中显示为 .notdef 方框）
+    sorted.entry('\u{3000}' as u32).or_insert(GlyphInput {
+        ch: '\u{3000}', outline: None, advance_width: 1000, offset_x: 0, offset_y: 0, scale: 1.0,
+    });
 
     let mut builder = GlyfLocaBuilder::new();
 

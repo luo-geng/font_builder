@@ -197,6 +197,10 @@ impl StudioApp {
     }
 
     pub fn start_import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.busy {
+            self.set_status("正在处理上一个任务，请等当前任务完成后再拖入或选择文件。", true, cx);
+            return;
+        }
         let Some(project) = self.project.clone() else {
             self.set_status("请先创建或打开字体项目，再导入扫描件或照片。", true, cx);
             return;

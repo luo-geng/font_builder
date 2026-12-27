@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -81,9 +81,11 @@ pub struct StudioApp {
 
     _subscriptions: Vec<Subscription>,
 
-    thumb_cache: HashMap<String, Arc<RenderImage>>,
-    missing_thumb_cache: HashMap<char, Arc<RenderImage>>,
-    bez_cache: HashMap<String, Arc<BezPath>>,
+    thumb_cache: crate::lru::LruMap<String, Arc<RenderImage>>,
+    missing_thumb_cache: crate::lru::LruMap<char, Arc<RenderImage>>,
+    bez_cache: crate::lru::LruMap<String, Arc<BezPath>>,
+    /// 后台并发任务计数（替代先结束的任务把共享 busy 提前清 false 的竞态）
+    pub bg_task_count: usize,
     pub print_schematic_cache: Option<(String, Arc<RenderImage>)>,
     pub inspector_cache: Option<(String, Arc<RenderImage>)>,
     pub typing_strip_cache: Option<(String, Arc<RenderImage>, u32, u32)>,
@@ -179,9 +181,10 @@ impl StudioApp {
             live_adjust: None,
             pending_slider_sync: None,
             _subscriptions: subscriptions,
-            thumb_cache: HashMap::new(),
-            missing_thumb_cache: HashMap::new(),
-            bez_cache: HashMap::new(),
+            thumb_cache: crate::lru::LruMap::new(1500),
+            missing_thumb_cache: crate::lru::LruMap::new(2000),
+            bez_cache: crate::lru::LruMap::new(2000),
+            bg_task_count: 0,
             print_schematic_cache: None,
             inspector_cache: None,
             typing_strip_cache: None,
@@ -204,9 +207,12 @@ impl StudioApp {
     }
 
     pub fn open_project_at(&mut self, dir: &Path, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.busy {
+            return Err("后台任务正在处理中，请等当前任务完成后再打开其他项目。".into());
+        }
         let p = Project::open(dir)?;
         let root_str = p.root.display().to_string();
-        self.kerning = p.load_kerning();
+        self.kerning = p.load_kerning()?;
         self.project = Some(Arc::new(p));
         self.glyphs = BTreeMap::new();
         self.refresh_from_project();
@@ -225,12 +231,15 @@ impl StudioApp {
     }
 
     pub fn create_project_at(&mut self, dir: &Path, initial_chars: Vec<char>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.busy {
+            return Err("后台任务正在处理中，请等当前任务完成后再新建项目。".into());
+        }
         let fz = self.name_zh.read(cx).value().to_string();
         let fe = self.name_en.read(cx).value().to_string();
         let fz = if fz.trim().is_empty() { fe.clone() } else { fz };
         // ps_name 交给 Project::create 内部统一 sanitize 一次，避免预清洗导致 -Regular 叠加两次
         let p = Project::create(dir, &fz, &fe, &fe)?;
-        self.kerning = p.load_kerning();
+        self.kerning = p.load_kerning()?;
         self.project = Some(Arc::new(p));
         self.glyphs = BTreeMap::new();
         self.import_batches.clear();
@@ -326,12 +335,35 @@ impl StudioApp {
     }
 
     pub fn reset_adjust_for(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &self.project {
-            let default_adv = core_vector::default_advance_fallback(ch);
-            let _ = p.update_adjustment(ch, Some(default_adv), Some(0), Some(0), Some(1.0));
+        if let Some(p) = self.project.clone() {
+            let natural_adv = self.normalize_active_candidate_for_reset(ch, &p);
+            let _ = p.update_adjustment(ch, Some(natural_adv), Some(0), Some(0), Some(1.0));
             self.refresh_from_project();
         }
         self.select_char(ch, window, cx);
+    }
+
+    /// 恢复默认前把当前选用候选「当前屏幕上看到的最终轮廓」烘焙回它自己的 SVG，
+    /// 并返回自然默认字宽（全角 1000；半角按墨迹宽 + 左右各 45 边距计算），
+    /// 这样随后把 scale/offset 归零既不撤掉拍照逆补偿也不改变当前笔迹形状，且宽字不会被硬压成 500。
+    fn normalize_active_candidate_for_reset(&mut self, ch: char, p: &Project) -> u16 {
+        let (svg_rel, cand_id, adv, ox, oy, sc) = match self.glyphs.get(&codepoint_key(ch)).and_then(|e| e.active_candidate().map(|c| (e, c))) {
+            Some((e, c)) => (c.svg_path.clone(), c.id.clone(), e.advance_width, e.offset_x, e.offset_y, e.scale),
+            None => return core_vector::default_advance_fallback(ch),
+        };
+        let Some(base) = self.active_bez(ch) else { return core_vector::default_advance_fallback(ch) };
+        let final_bez = core_font::apply_adjustment(&base, adv, sc, ox, oy);
+        if sc != 1.0 || ox != 0 || oy != 0 {
+            let svg = core_vector::write_glyph_svg(&final_bez, core_vector::SVG_BASELINE_Y);
+            let _ = core_model::atomic_write(&p.root.join(&svg_rel), svg.as_bytes());
+            self.bez_cache.remove(&cand_id);
+        }
+        if core_model::is_cjk_or_fullwidth(ch) {
+            1000
+        } else {
+            let bb = kurbo::Shape::bounding_box(&final_bez);
+            (bb.width() + 90.0).round().clamp(50.0, 1500.0) as u16
+        }
     }
 
     pub fn switch_candidate(&mut self, ch: char, cand_id: &str, cx: &mut Context<Self>) {
@@ -347,10 +379,9 @@ impl StudioApp {
         let entry = self.glyphs.get(&codepoint_key(ch))?;
         let cand = entry.active_candidate()?;
         let key = cand.id.clone();
-        if let Some(b) = self.bez_cache.get(&key) { return Some(b.clone()); }
+        if let Some(b) = self.bez_cache.get(&key) { return Some(b); }
         let root = self.project.as_ref()?.root.clone();
         let bez = crate::render_img::load_candidate_bez(&root, cand)?;
-        if self.bez_cache.len() >= 2000 { self.bez_cache.clear(); }
         self.bez_cache.insert(key, bez.clone());
         Some(bez)
     }
@@ -360,20 +391,18 @@ impl StudioApp {
         let cand = entry.active_candidate()?;
         let (adv, ox, oy, sc) = self.current_adjust_for(ch, cx);
         let key = format!("{}|{adv}|{ox}|{oy}|{sc:.3}", cand.id);
-        if let Some(t) = self.thumb_cache.get(&key) { return Some(t.clone()); }
+        if let Some(t) = self.thumb_cache.get(&key) { return Some(t); }
         let bez = self.active_bez(ch)?;
         let img = crate::render_img::render_hand_glyph_paper(&bez, adv, sc, ox, oy, 96, false, true);
         let arc = crate::render_img::rgba_to_render_image(img);
-        if self.thumb_cache.len() >= 1500 { self.thumb_cache.clear(); }
         self.thumb_cache.insert(key, arc.clone());
         Some(arc)
     }
 
     pub fn missing_thumb(&mut self, ch: char) -> Arc<RenderImage> {
-        if let Some(t) = self.missing_thumb_cache.get(&ch) { return t.clone(); }
+        if let Some(t) = self.missing_thumb_cache.get(&ch) { return t; }
         let img = crate::render_img::render_missing_thumb(ch);
         let arc = crate::render_img::rgba_to_render_image(img);
-        if self.missing_thumb_cache.len() >= 2000 { self.missing_thumb_cache.clear(); }
         self.missing_thumb_cache.insert(ch, arc.clone());
         arc
     }
@@ -385,6 +414,7 @@ impl StudioApp {
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.bg_task_count += 1;
         self.busy = true;
         self.status = Some((label.to_string(), false));
         cx.notify();
@@ -394,7 +424,8 @@ impl StudioApp {
         cx.spawn(async move |_weak, acx: &mut AsyncApp| {
             let res = bg_task.await;
             me.update(acx, |this, cx| {
-                this.busy = false;
+                this.bg_task_count = this.bg_task_count.saturating_sub(1);
+                this.busy = this.bg_task_count > 0;
                 done(this, res, cx);
                 cx.notify();
             });

@@ -47,8 +47,6 @@ pub struct PhotoSheet {
     pub s_offx: Entity<SliderState>,
     pub s_offy: Entity<SliderState>,
     pub s_adv: Entity<SliderState>,
-    /// 上一次同步到滑块的推荐字宽（用于判断用户是否手动改过字间距滑块）。
-    pub last_rec_adv: u16,
     pub preview_cache: Option<(String, Arc<RenderImage>)>,
     pub compare_cache: Option<(String, Arc<RenderImage>)>,
     pub error: Option<String>,
@@ -167,7 +165,6 @@ impl StudioApp {
             photo_thumb: data.photo_thumb,
             paper_bg: rgba_to_render_image(paper_guide_canvas(280)),
             char_input, s_scale, s_offx, s_offy, s_adv,
-            last_rec_adv: 1000,
             preview_cache: None,
             compare_cache: None,
             error: None,
@@ -200,7 +197,6 @@ impl StudioApp {
         let neutral = sheet.neutral_bez.clone();
         let (_, adv_rec) = core_vector::photo_initial_layout(ch, &neutral);
         if let Some(s) = self.photo_sheet.as_mut() {
-            s.last_rec_adv = adv_rec;
             s.error = None;
             s.s_scale.update(cx, |s, cx| s.set_value(1.0f32, window, cx));
             s.s_offx.update(cx, |s, cx| s.set_value(0.0f32, window, cx));
@@ -210,35 +206,19 @@ impl StudioApp {
     }
 
     /// 预览与收进字库共用的纯计算：现场读当前输入字符（未填时先用 '中' 落位，保证预览不压在基线下），
-    /// 从不变的 neutral_bez 现场算推荐落位，再叠加用户实际改过的滑块值。返回 (最终轮廓, adv, ox, oy, sc, 预览字符)。
+    /// 从不变的 neutral_bez 现场算推荐落位（中心基准 adv_rec），大小/高低/左右滑块始终相对该基准框缩放平移，
+    /// 字间距改成 adv_s 时整体平移半个字宽差保持字形在新字宽内居中。返回 (最终轮廓, adv, ox, oy, sc, 预览字符)。
     fn current_final_bez(&self, cx: &App) -> (BezPath, u16, i16, i16, f32, char) {
         let Some(sheet) = &self.photo_sheet else { return (BezPath::new(), 1000, 0, 0, 1.0, '中') };
         let ch = self.current_char_opt(cx).unwrap_or('中');
         let (placed, adv_rec) = core_vector::photo_initial_layout(ch, &sheet.neutral_bez);
         let (adv_s, ox_s, oy_s, sc_s) = self.sheet_sliders(cx);
-        let pos_default = (sc_s - 1.0).abs() < 1e-3 && ox_s == 0 && oy_s == 0;
-        let adv_untouched = adv_s == adv_rec || adv_s == sheet.last_rec_adv;
-        if pos_default && adv_untouched {
-            (placed, adv_rec, 0, 0, 1.0, ch)
-        } else {
-            let adv = if adv_untouched { adv_rec } else { adv_s };
-            let (ox, oy, sc) = if pos_default { (0, 0, 1.0) } else { (ox_s, oy_s, sc_s) };
-            let final_bez = if pos_default { placed } else { core_font::apply_adjustment(&placed, adv, sc, ox, oy) };
-            (final_bez, adv, ox, oy, sc, ch)
+        let mut final_bez = core_font::apply_adjustment(&placed, adv_rec, sc_s, ox_s, oy_s);
+        let shift_x = (adv_s as f64 - adv_rec as f64) / 2.0;
+        if shift_x != 0.0 {
+            final_bez.apply_affine(kurbo::Affine::translate((shift_x, 0.0)));
         }
-    }
-
-    /// 把滑块刻度显示同步到当前实际生效的预览参数（有变化才 set_value，收敛一次不会循环）。
-    fn sync_photo_slider_readouts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (_, adv, ox, oy, sc, _) = self.current_final_bez(cx);
-        let (ca, co_x, co_y, cs) = self.sheet_sliders(cx);
-        if let Some(sheet) = self.photo_sheet.as_mut() {
-            sheet.last_rec_adv = adv;
-            if ca != adv { sheet.s_adv.update(cx, |s, cx| s.set_value(adv as f32, window, cx)); }
-            if co_x != ox { sheet.s_offx.update(cx, |s, cx| s.set_value(ox as f32, window, cx)); }
-            if co_y != oy { sheet.s_offy.update(cx, |s, cx| s.set_value(oy as f32, window, cx)); }
-            if (cs - sc).abs() > 1e-4 { sheet.s_scale.update(cx, |s, cx| s.set_value(sc, window, cx)); }
-        }
+        (final_bez, adv_s, ox_s, oy_s, sc_s, ch)
     }
 
     pub fn pick_photo_for_sheet(&mut self, preset_char: Option<char>, cx: &mut Context<Self>) {
@@ -386,9 +366,8 @@ impl StudioApp {
         );
     }
 
-    pub(crate) fn render_photo_sheet_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_photo_sheet_overlay(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.photo_sheet.is_none() { return None; }
-        self.sync_photo_slider_readouts(window, cx);
 
         let (final_bez, adv, ox, oy, sc, cur_ch) = self.current_final_bez(cx);
         let (

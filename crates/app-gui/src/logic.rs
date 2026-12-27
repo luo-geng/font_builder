@@ -162,7 +162,7 @@ pub fn export_font_bytes(project: &Project) -> Result<(Vec<u8>, usize), String> 
     }
     let count = glyphs.iter().filter(|g| g.outline.is_some()).count();
     // 加载项目 Kerning 表（关闭或未设置时传空表）
-    let kd = project.load_kerning();
+    let kd = project.load_kerning()?;
     let km = if kd.enabled { kd.effective_char_pairs() } else { std::collections::BTreeMap::new() };
     let bytes = compile_ttf(&FontMetricsInput {
         family_en: project.meta.family_en.clone(),
