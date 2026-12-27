@@ -5,6 +5,7 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
 
 use core_font::GlyphInput;
 use core_model::{KERNING_MAX, KERNING_MIN, KerningData, kerning_key};
@@ -179,7 +180,7 @@ impl StudioApp {
             .child(outline_btn("btn-kern-reset-one", "这对恢复自动", busy)
                 .on_click(cx.listener(|this, _, _, cx| this.reset_selected_pair(cx))));
 
-        let list = div().id("kern-pair-list").h(px(74.)).w_full().overflow_y_scroll().flex().flex_col().gap_1();
+        let list = div().id("kern-pair-list").h(px(74.)).w_full().overflow_y_scroll().track_scroll(&self.kern_pair_scroll).vertical_scrollbar(&self.kern_pair_scroll).pr(px(12.)).flex().flex_col().gap_1();
         let list: AnyElement = if rows.is_empty() {
             div().child(muted_text("还没有非零的字偶距调整。点「按笔迹生成推荐」一键估算，或在上方输入两个字点「收紧 20」。"))
                 .into_any_element()

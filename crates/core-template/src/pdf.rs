@@ -10,7 +10,10 @@ use qrcode::{EcLevel, QrCode};
 
 use crate::charset::{dedupe_writable, paginate_chars};
 use crate::ids::{encode_qr_payload, next_page_id};
-use crate::preset::{A4_H_MM, A4_W_MM, BOX_BORDER_MM, GUIDE_RGB, MmRect, Preset};
+use crate::preset::{
+    A4_H_MM, A4_W_MM, BOX_BORDER_MM, GUIDE_BASELINE_DASH_MM, GUIDE_BASELINE_GAP_MM, GUIDE_BASELINE_RGB,
+    GUIDE_DASH_MM, GUIDE_GAP_MM, GUIDE_RGB, GUIDE_WIDTH_MM, MmRect, Preset,
+};
 use crate::prompt_font::{PromptFontData, load_prompt_font_data};
 
 /// 霞鹜文楷 v1.530（SIL OFL 1.1 + 附加许可，见 LICENSES/OFL-LXGWWenKai.txt）。
@@ -42,18 +45,6 @@ fn rect_top_left_to_pdf(r: &MmRect, mode: PaintMode) -> Rect {
 }
 
 fn rgb_color(rgb: (f32, f32, f32)) -> Color { Color::Rgb(Rgb::new(rgb.0, rgb.1, rgb.2, None)) }
-
-fn push_line(ops: &mut Vec<Op>, x1: f64, y1: f64, x2: f64, y2: f64) {
-    ops.push(Op::DrawLine {
-        line: Line {
-            points: vec![
-                LinePoint { p: Point { x: mm_to_pt(x1), y: mm_to_pt(A4_H_MM - y1) }, bezier: false },
-                LinePoint { p: Point { x: mm_to_pt(x2), y: mm_to_pt(A4_H_MM - y2) }, bezier: false },
-            ],
-            is_closed: false,
-        },
-    });
-}
 
 fn push_show_text(ops: &mut Vec<Op>, font: PdfFontHandle, size_pt: f32, x_pt: Pt, y_pt: Pt, text: String) {
     ops.push(Op::StartTextSection);
@@ -188,7 +179,31 @@ fn cache_prompt_polygons(
     cache
 }
 
-/// 生成单页 PDF 的全部绘图指令：定位黑块 -> 浅青参考线与框 -> 矢量提示字 -> 页脚 QR 与人眼可读编号。
+fn push_dashed_line(ops: &mut Vec<Op>, x1: f64, y1: f64, x2: f64, y2: f64, dash_mm: f64, gap_mm: f64) {
+    // 只处理格内水平线或垂直线；画断开短实线段而非 PDF dash 状态，各阅读器与打印机渲染完全一致
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len = dx.abs().max(dy.abs());
+    let period = dash_mm + gap_mm;
+    let mut start = 0.0;
+    while start + 0.5 <= len {
+        let end = (start + dash_mm).min(len);
+        let t0 = start / len;
+        let t1 = end / len;
+        ops.push(Op::DrawLine {
+            line: Line {
+                points: vec![
+                    LinePoint { p: Point { x: mm_to_pt(x1 + dx * t0), y: mm_to_pt(A4_H_MM - (y1 + dy * t0)) }, bezier: false },
+                    LinePoint { p: Point { x: mm_to_pt(x1 + dx * t1), y: mm_to_pt(A4_H_MM - (y1 + dy * t1)) }, bezier: false },
+                ],
+                is_closed: false,
+            },
+        });
+        start += period;
+    }
+}
+
+/// 生成单页 PDF 的全部绘图指令：定位黑块 -> 浅灰虚线参考线与框 -> 矢量提示字 -> 页脚 QR 与人眼可读编号。
 fn build_sheet_page_ops(
     preset: &Preset,
     entry: &TemplateEntry,
@@ -206,20 +221,28 @@ fn build_sheet_page_ops(
         ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&mr, PaintMode::Fill) });
     }
 
-    // 书写框：浅青参考线 + 黑框
+    // 书写框：浅灰虚线副参考线 + 稍深落笔基线 + 黑框（分三组批画，颜色只切三次）
+    ops.push(Op::SetOutlineThickness { pt: mm_to_pt(GUIDE_WIDTH_MM) });
+    ops.push(Op::SetOutlineColor { col: rgb_color(GUIDE_RGB) });
     for c in &entry.cells {
-        let (row, col) = (c.row, c.col);
-        let b = preset.box_rect_mm(row, col);
-        ops.push(Op::SetOutlineColor { col: rgb_color(GUIDE_RGB) });
-        ops.push(Op::SetOutlineThickness { pt: mm_to_pt(0.25) });
+        let b = preset.box_rect_mm(c.row, c.col);
         let pad = preset.inner_inset_mm() * 0.5;
-        push_line(&mut ops, b.x + pad, b.y_top + b.h * 0.5, b.right() - pad, b.y_top + b.h * 0.5);
-        let base_y = preset.baseline_y_top_mm(row, col);
-        push_line(&mut ops, b.x + pad, base_y, b.right() - pad, base_y);
-        push_line(&mut ops, b.cx(), b.y_top + pad, b.cx(), b.bottom() - pad);
+        push_dashed_line(&mut ops, b.x + pad, b.y_top + b.h * 0.5, b.right() - pad, b.y_top + b.h * 0.5, GUIDE_DASH_MM, GUIDE_GAP_MM);
+        push_dashed_line(&mut ops, b.cx(), b.y_top + pad, b.cx(), b.bottom() - pad, GUIDE_DASH_MM, GUIDE_GAP_MM);
+    }
 
-        ops.push(Op::SetOutlineColor { col: rgb_color((0.08, 0.08, 0.08)) });
-        ops.push(Op::SetOutlineThickness { pt: mm_to_pt(BOX_BORDER_MM) });
+    ops.push(Op::SetOutlineColor { col: rgb_color(GUIDE_BASELINE_RGB) });
+    for c in &entry.cells {
+        let base_y = preset.baseline_y_top_mm(c.row, c.col);
+        let b = preset.box_rect_mm(c.row, c.col);
+        let pad = preset.inner_inset_mm() * 0.5;
+        push_dashed_line(&mut ops, b.x + pad, base_y, b.right() - pad, base_y, GUIDE_BASELINE_DASH_MM, GUIDE_BASELINE_GAP_MM);
+    }
+
+    ops.push(Op::SetOutlineColor { col: rgb_color((0.08, 0.08, 0.08)) });
+    ops.push(Op::SetOutlineThickness { pt: mm_to_pt(BOX_BORDER_MM) });
+    for c in &entry.cells {
+        let b = preset.box_rect_mm(c.row, c.col);
         ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&b, PaintMode::Stroke) });
     }
 

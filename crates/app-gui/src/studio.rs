@@ -11,10 +11,10 @@ use kurbo::BezPath;
 use core_model::{
     ConflictPolicy, GlyphEntry, Project, codepoint_key,
 };
-use core_template::{ascii_set, dedupe_writable, get_preset, hanzi_level1, zh_punctuation_set, Preset};
+use core_template::{ascii_alnum_set, dedupe_writable, get_preset, hanzi_simp_common, Preset};
 
 use crate::logic::{
-    Filter, Step, safe_dir_name, target_chars_from_map,
+    Filter, Step, safe_dir_name,
 };
 
 pub struct PendingPage {
@@ -34,10 +34,11 @@ pub struct PendingBatch {
 pub struct StudioApp {
     pub project: Option<Arc<Project>>,
     pub glyphs: BTreeMap<String, GlyphEntry>,
-    pub target_chars: Vec<char>,
     pub glyphs_rev: u64,
 
     pub step: Step,
+    /// 已打开项目时用户主动切到「新建项目」表单（不丢失当前 project，可取消返回）。
+    pub show_new_project_form: bool,
     pub preset_id: String,
     pub policy: ConflictPolicy,
     pub filter: Filter,
@@ -50,15 +51,24 @@ pub struct StudioApp {
     pub photo_sheet: Option<crate::photo_sheet::PhotoSheet>,
     pub pending_photo_open: Option<(crate::photo_sheet::PendingPhotoData, Option<char>)>,
     pub prompt_font_picker: Option<crate::prompt_font_ui::PromptFontPicker>,
-    /// 收进字库后左栏进度条的过渡区间 (旧比例, 新比例)，用 GPUI 原生动画平滑过渡。
-    pub progress_anim: Option<(f32, f32)>,
     /// 刚通过拍照补字入库的字符：在网格里给 900ms 松绿细框定位回执。
     pub just_added_char: Option<char>,
+    /// 左栏邮箱被点击复制后短暂显示「已复制邮箱」（1.6 秒还原），seq 防止旧定时器覆盖新点击。
+    pub email_copied: bool,
+    pub email_copy_seq: u64,
     pub show_help_overlay: bool,
     /// 新建项目的保存父目录（用户在「起名字」页可改）；默认系统「文档/手写字体工坊」。
     pub save_dir: PathBuf,
 
     pub import_batches: Vec<PendingBatch>,
+
+    /// 各滚动区共享的句柄：同时喂给滚动容器（track_scroll）和常驻滚动条（vertical_scrollbar）。
+    pub name_left_scroll: ScrollHandle,
+    pub print_left_scroll: ScrollHandle,
+    pub print_right_scroll: ScrollHandle,
+    pub import_list_scroll: ScrollHandle,
+    pub library_grid_scroll: UniformListScrollHandle,
+    pub kern_pair_scroll: ScrollHandle,
 
     pub kerning: core_model::KerningData,
     pub kerning_rev: u64,
@@ -89,27 +99,26 @@ pub struct StudioApp {
     pub print_schematic_cache: Option<(String, Arc<RenderImage>)>,
     pub inspector_cache: Option<(String, Arc<RenderImage>)>,
     pub typing_strip_cache: Option<((String, u32, u64, Vec<(char, u16, i16, i16, u32, Option<String>)>), Arc<RenderImage>, u32, u32)>,
-    pub lib_filter_cache: Option<(u64, Filter, bool, Arc<Vec<char>>)>,
+    pub lib_filter_cache: Option<(u64, Filter, Arc<Vec<char>>)>,
 }
 
 pub(crate) fn slider_single(v: &SliderValue) -> f32 {
     match v { SliderValue::Single(x) => *x, SliderValue::Range(a, _) => *a }
 }
 
-pub fn starter_small_chars() -> Vec<char> {
-    dedupe_writable(&(ascii_set().into_iter().chain(hanzi_level1(26)).collect::<String>()))
-}
-
-pub fn starter_daily_chars() -> Vec<char> {
-    dedupe_writable(&(ascii_set().into_iter().chain(zh_punctuation_set()).chain(hanzi_level1(180)).collect::<String>()))
+/// 新建项目默认预填的起始字帖：英文与数字 62 字 + 通规一级字表最高频前 300 字 = 362 字。
+/// 不设多档选择（避免用户纠结），后续在「印字帖」按通用规范一/二/三级逐级参考加字。
+pub fn starter_chars() -> Vec<char> {
+    let s: String = ascii_alnum_set().into_iter().chain(hanzi_simp_common().into_iter().take(300)).collect();
+    dedupe_writable(&s)
 }
 
 impl StudioApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name_zh = cx.new(|cx| InputState::new(window, cx).placeholder("例如：阿林的日常手写").default_value("我的手写字"));
         let name_en = cx.new(|cx| InputState::new(window, cx).placeholder("例如：Alin Handwriting").default_value("My Handwriting"));
-        let starter: String = starter_small_chars().into_iter().collect();
-        let chars_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("粘贴或输入想写的字（自动去重，空格无需手写）").default_value(starter).rows(5));
+        let starter: String = starter_chars().into_iter().collect();
+        let chars_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("粘贴或输入想写的字（自动去重，空格无需手写）").default_value(starter).rows(4));
         let phrase_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入一句话试试你的笔迹……").default_value("山河故人，来日方长。"));
         let kerning_left_input = cx.new(|cx| InputState::new(window, cx).placeholder("左字").default_value("T"));
         let kerning_right_input = cx.new(|cx| InputState::new(window, cx).placeholder("右字").default_value("o"));
@@ -145,9 +154,9 @@ impl StudioApp {
         Self {
             project: None,
             glyphs: BTreeMap::new(),
-            target_chars: Vec::new(),
             glyphs_rev: 0,
             step: Step::Name,
+            show_new_project_form: false,
             preset_id: core_template::PEN_A4_ID.to_string(),
             policy: ConflictPolicy::KeepAsCandidate,
             filter: Filter::All,
@@ -159,11 +168,18 @@ impl StudioApp {
             photo_sheet: None,
             pending_photo_open: None,
             prompt_font_picker: None,
-            progress_anim: None,
             just_added_char: None,
+            email_copied: false,
+            email_copy_seq: 0,
             show_help_overlay: false,
             save_dir: crate::logic::default_projects_root(),
             import_batches: Vec::new(),
+            name_left_scroll: ScrollHandle::default(),
+            print_left_scroll: ScrollHandle::default(),
+            print_right_scroll: ScrollHandle::default(),
+            import_list_scroll: ScrollHandle::default(),
+            library_grid_scroll: UniformListScrollHandle::default(),
+            kern_pair_scroll: ScrollHandle::default(),
             kerning: core_model::KerningData::default(), kerning_rev: 0, show_kerning_panel: false,
             kerning_left_input, kerning_right_input,
             name_zh, name_en, chars_input, phrase_input,
@@ -185,7 +201,6 @@ impl StudioApp {
     pub fn refresh_from_project(&mut self) {
         if let Some(p) = &self.project {
             self.glyphs = p.load_glyphs().unwrap_or_default();
-            self.target_chars = target_chars_from_map(&p.load_template_map().unwrap_or_default());
         }
         self.glyphs_rev += 1;
     }
@@ -219,8 +234,18 @@ impl StudioApp {
         self.selected_char = None;
         self.kerning_rev += 1;
         self.show_kerning_panel = false;
+        self.show_new_project_form = false;
         self.refresh_from_project();
         Ok(())
+    }
+
+    /// 打开「新建项目」表单（顶栏与项目信息页共用）：保留当前已打开项目，允许用户取消返回。
+    pub fn open_new_project_form(&mut self, cx: &mut Context<Self>) {
+        if self.busy { return; }
+        self.persist_live_adjust(cx);
+        self.show_new_project_form = true;
+        self.step = Step::Name;
+        cx.notify();
     }
 
     pub fn open_project_at(&mut self, dir: &Path, cx: &mut Context<Self>) -> Result<(), String> {

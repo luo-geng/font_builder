@@ -24,6 +24,27 @@ fn stroke_rect_px(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, t: i32, c
     fill_rect_px(img, x + w - t, y, x + w, y + h, c);
 }
 
+fn dashed_line_px(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, px_per_mm: f64, dash_mm: f64, gap_mm: f64, c: [u8; 3]) {
+    let len = (x1 - x0).abs().max((y1 - y0).abs()) as f64;
+    if len <= 0.0 { return; }
+    let dash = dash_mm * px_per_mm;
+    let period = (dash_mm + gap_mm) * px_per_mm;
+    let vertical = x0 == x1; // 横线画 2px 高、竖线画 2px 宽，保证横竖参考线粗细一致
+    let mut s = 0.0;
+    while s + 2.0 <= len {
+        let e = (s + dash).min(len);
+        let (a, b) = (s / len, e / len);
+        let (sx0, sy0) = ((x0 as f64 + (x1 - x0) as f64 * a) as i32, (y0 as f64 + (y1 - y0) as f64 * a) as i32);
+        let (sx1, sy1) = ((x0 as f64 + (x1 - x0) as f64 * b) as i32, (y0 as f64 + (y1 - y0) as f64 * b) as i32);
+        if vertical {
+            fill_rect_px(img, sx0, sy0.min(sy1), sx0 + 2, sy0.max(sy1) + 1, c);
+        } else {
+            fill_rect_px(img, sx0.min(sx1), sy0, sx0.max(sx1) + 1, sy0 + 2, c);
+        }
+        s += period;
+    }
+}
+
 /// 生成前 3 列 × 2 行的放大方格样张（提示字位置与 PDF 完全一致，可用自选本地提示字体）。
 pub fn render_paper_detail(preset: &Preset, chars: &[char], prompt_font: Option<&PromptFontData>) -> Arc<RenderImage> {
     rgba_to_render_image(render_paper_detail_rgba(preset, chars, prompt_font))
@@ -55,12 +76,20 @@ pub fn render_paper_detail_rgba(preset: &Preset, chars: &[char], prompt_font: Op
             let by = (pad + r as f64 * pitch_y + header_px).round() as i32;
             let side = box_px.round() as i32;
 
-            // 浅青参考线（位置按真实 mm 比例）
+            // 浅灰虚线参考线：基线（#CCCCCC）略深略密，50% 副线（#DCDCDC）更浅更疏，与 PDF 参数一致
+            let sub_gray = [0xDC, 0xDC, 0xDC];
+            let base_gray = [0xCC, 0xCC, 0xCC];
+            let pad_px = (preset.inner_inset_mm() * 0.5 * px_per_mm).round() as i32;
+            let (lx0, lx1) = (bx + pad_px, bx + side - pad_px);
+            let (ty0, ty1) = (by + pad_px, by + side - pad_px);
             let cy_base = (by as f64 + box_px * core_template::preset::BASELINE_FRAC_IN_BOX).round() as i32;
-            fill_rect_px(&mut buf, bx + 4, cy_base, bx + side - 4, cy_base + 1, [0x8F, 0xD6, 0xDE]);
+            dashed_line_px(&mut buf, lx0, cy_base, lx1, cy_base, px_per_mm,
+                core_template::preset::GUIDE_BASELINE_DASH_MM, core_template::preset::GUIDE_BASELINE_GAP_MM, base_gray);
             let cy_mid = (by as f64 + box_px * 0.5).round() as i32;
-            fill_rect_px(&mut buf, bx + 4, cy_mid, bx + side - 4, cy_mid + 1, [0xD5, 0xF0, 0xF2]);
-            fill_rect_px(&mut buf, bx + side / 2, by + 4, bx + side / 2 + 1, by + side - 4, [0xD5, 0xF0, 0xF2]);
+            dashed_line_px(&mut buf, lx0, cy_mid, lx1, cy_mid, px_per_mm,
+                core_template::preset::GUIDE_DASH_MM, core_template::preset::GUIDE_GAP_MM, sub_gray);
+            dashed_line_px(&mut buf, bx + side / 2, ty0, bx + side / 2, ty1, px_per_mm,
+                core_template::preset::GUIDE_DASH_MM, core_template::preset::GUIDE_GAP_MM, sub_gray);
             stroke_rect_px(&mut buf, bx, by, side, side, 2, [56, 66, 70]);
 
             // 提示字：与 PDF 相同的 prompt_rect_mm 目标框映射（固定缩放，不按单字外框拉伸）

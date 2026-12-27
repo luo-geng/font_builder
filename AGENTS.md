@@ -7,7 +7,8 @@
 **目标**：100% 本地离线、跨 Windows / Linux / macOS 的桌面工具，让普通人把纸上的手写字变成可安装打字的 `.ttf` 字体。
 
 **已拍板决策（不要擅自回退）**：
-- **轻量起步、增量扩字**：首批引导写 100–500 字（英文数字标点 + 常用汉字）即可出可用字体，后续经补字 PDF 或单字拍照扩字；内置 3500 字表不强迫一次写完。
+- **轻量起步、增量扩字**：新建项目不设多档选择，统一只有一个「新建项目」动作，默认预填英文数字 62 字 + 一级字表最高频前 300 字（共 362 字，`starter_chars`）作起步，后续按《通用规范汉字表》一/二/三级逐级参考加字或经补字 PDF、单字拍照扩字。内置分层字池（`core-template/assets/charset/*.txt`，开发期由 `scripts/build_charsets.py` 生成并 `include_str!` 内嵌、经霞鹜 cmap 过滤确保提示字可印）：`hanzi_simp_common`（通规一级 3500 全集，按六亿语料字频降序）、`hanzi_tgh_level2`（二级 3000）、`hanzi_tgh_level3`（三级 1605）、`hanzi_simp_tgh_all`（通规全量 8105，即上述三级顺序拼接）、`hanzi_trad_common`（Big5 标准常用区 5401，按对应简体字频重排）、`hanzi_trad_ext`（6444，以繁体常用 5401 为前缀），外加 `ascii_alnum_set`（62 个字母数字）与 `symbol_set`（中英标点与常用符号）。字频与 OpenCC 映射数据为 Apache-2.0（见 `LICENSES/ThirdParty-Notices.md`），只内嵌纯汉字序列。
+- **简繁共存一个工程，运行时不做简繁转换**：同一字体项目与 TTF 内简体字、繁体字按各自 Unicode 码点独立建条目与 cmap 映射（如「国 U+56FD」与「國 U+570B」互不覆盖）；简繁同形字（如山、人）只写一次两边共用。不拆简繁两个工程，也不内嵌简繁转换器。
 - **采集方式**：主输入为扫描仪多页 PDF（Flate / JPEG / CCITT G4 / JBIG2，200–600 DPI，允许缩放偏斜）；辅以「单字 + 照片」补字（选文件 / 拖入 / 粘贴剪贴板截图）。**绝不 OCR，字符必须由用户确认或输入**。
 - **GUI 栈**：仅用 `gpui-kit = "=1.1.0"`（默认后端即上游 `gpui =0.3.0`），不混开第二渲染核心（`gpui-fast`/`gpui-pre`）。UI 直接调同进程 Rust 核心 crate，禁止 IPC/JSON 桥。升级 gpui-kit 须单独立项跑全量测试。
 - **代码许可与第三方许可**：代码 MIT（`Cargo.toml` workspace `license = "MIT"`）；GPUI / GPUI Kit 为 Apache-2.0（随包带 `LICENSES/Apache-2.0.txt` 与 `LICENSES/ThirdParty-Notices.md`）。
@@ -29,15 +30,16 @@
 
 1. **禁止逐字按墨迹紧框拉伸**
    - 字帖切格映射为预设固定的 `cell_inner -> em_box` 仿射变换（等比 scale + 基线平移），保留写大写小相对关系。
-   - `unitsPerEm = 1000`，基线 `y = 0`（对应框内 76% 处的浅青横线），字身约上 `+800`、下伸 `-200`。格子底边不对应基线。
+   - `unitsPerEm = 1000`，基线 `y = 0`（对应纸面框内 76% 处的浅灰虚线基线），字身约上 `+800`、下伸 `-200`。格子底边不对应基线。
    - 用户微调 `scale / offset_x / offset_y / advance_width` 在固定映射之上叠加。
 2. **参考线掉色与 R 通道提笔画**
-   - 框内三条 `#D8F6FA`（R=216，宽 0.25mm）线：76% 横线 = 基线（映射 `y=0`），50% 横线与 50% 竖线仅供书写参考。**定位靠四角黑块、识别靠页脚 QR、切格靠固定几何内缩 5.5%，均不读这三条线**。**严禁纯青 `#00FFFF`（R=0 会变黑线）**。
-   - 格内用 R 通道阈值 `R < local_bg_R × 0.72`（`local_bg_R` 取 85 分位数）：浅青比值 ≈0.85–0.90 判白消失，黑/蓝黑/铅笔/纯蓝墨水判墨。定位块与 QR 用亮度灰度图。
-   - **使用边界（README 与界面提示必写）**：红/橙/粉色笔 R 高会被滤掉，禁用；1-bit 黑白扫描会把浅青线打成脏线（面积超 `despeckle_mask` 5px² 去噪阈值会混入字），限 24-bit 彩色或 8-bit 灰度 300–600 DPI。
+   - 框内三条 **浅灰虚线，基线与副线分层**：76% 下横虚线 = 落笔基线（映射 `y=0`），用 `#CCCCCC`（R=G=B=204）且虚线稍连贯；50% 横/竖虚线仅供书写参考，用 `#DCDCDC`（R=G=B=220）更浅更疏安静退后。样式常量以 `preset.rs` 为准：`GUIDE_BASELINE_RGB` / `GUIDE_BASELINE_DASH_MM=2.4` / `GUIDE_BASELINE_GAP_MM=1.0` 与 `GUIDE_RGB` / `GUIDE_DASH_MM=1.6` / `GUIDE_GAP_MM=1.4`，线宽统一 `GUIDE_WIDTH_MM=0.28`；`pdf.rs` 用 `push_dashed_line` 画断开短 `DrawLine` 段（不依赖 PDF dash 状态，保证各阅读器与打印机渲染一致），示意图 `schematic.rs` 同步画两种虚线（横 2px 高、竖 2px 宽一致）。**定位靠四角黑块、识别靠页脚 QR、切格靠固定几何内缩 5.5%，均不读这三条线**。**严禁改成低 R 深色（R≤170 左右）或纯青 `#00FFFF`**。
+   - **为什么用中性浅灰而不用旧浅青 `#D8F6FA`（第一性原理）**：彩色/灰度扫描只看 R 通道，基线 R=204、副线 R=220 都远高于判墨阈值（纸白 235–245 时 `thr` 约 169–176），稳定判白消失；黑白打印机只有黑碳粉，旧浅青按亮度加权转成灰度 237.5（仅约 6.8% 黑度），低于激光半色调稳定显影能力会断线甚至整条消失（看不见基线会让字底偏离 `y=0`），或被驱动「纯黑白文本增强」二值化成黑线。改用 R=G=B 的中性浅灰后任何驱动灰度公式结果都与 R 值相同（基线约 20%、副线约 14% 黑度），打印清晰且扫描 R 不变。线宽统一保持 0.28mm（不低于激光半色调网点间距 0.2–0.3mm），不盲目调细。
+   - 格内用 R 通道阈值 `R < local_bg_R × 0.72`（封顶 185，`local_bg_R` 取 85 分位数）：浅灰虚线判白消失，黑/蓝黑/铅笔/纯蓝墨水判墨。`despeckle_mask` 仅清 4 连通 ≤4px² 噪点，**救不了连通实线**，参考线不混入靠的是纸面灰度本身高于阈值。定位块与 QR 用亮度灰度图。
+   - **使用边界（README 与界面提示必写）**：彩色或黑白打印机均可直接打，但黑白机必须用普通「灰度/黑白」模式，**禁用「纯黑白文本 / 线条增强 / 1-bit 二值化」打印模式**；扫描限 24-bit 彩色或 8-bit 灰度 300–600 DPI，**禁用 1-bit 黑白扫描**（会把参考线阈值化成脏线）；红/橙/粉色笔 R 高会被滤掉，禁用。测试 `core-vision/tests/mono_print_guides.rs` 模拟黑白激光半色调+网点扩大+扫描劣化验证留白格、字腔与笔画外沿零污染。
    - **单字拍照落位**：照片紧框裁剪会抹掉绝对大小，`vectorize_photo_mask` 只做中性等比映射，`photo_initial_layout(ch, neutral_bez)` 按**用户输入字符**类别定初始字高与底边（汉字 760 底 0；`.` 85 底 0；小写 x 高 460 底 0；`g/p/q/y` 总高 660 底 -190；逗号 95 底 -70；引号顶挂等），落位直接写进基准轮廓 `placed_bez`（严禁拉满统一字高）。校样滑块初值 `scale=1.0`（避开 entry.scale 0.2..3.0 钳制），预览与提交共用 `current_final_bez` 现场按输入字符算（大小/位置相对 `adv_rec` 基准框缩放，字间距改为 `adv_s` 时平移 `(adv_s-adv_rec)/2` 居中），返回值即滑块值，不依赖 render 副作用、不回写滑块。
 3. **字宽 advance_width**：汉字与全角标点 `1000`（居中）；半角按墨迹宽 + 边距（左右各 45）计算；`U+0020` 空格无轮廓 `advance_width=500`，`U+3000` 全角空格无轮廓默认 `1000`。全角范围以 `is_cjk_or_fullwidth` 为准（含 `—`、`…`、弯引号、`·`）；`…` 按目标宽 860 落位，全角字最大墨迹宽限 880 防超宽压邻字。全角 `，`（U+FF0C）与半角 `,`（U+002C）独立建条目绝不混同。
-4. **模板安全几何（单测断言）**：A4 `210×297mm`；四角定位块外缘距纸边 `>= 12mm` 且与书写框黑线净距不相连；提示条净高 `>= 4.5mm`（框内除浅青线外全空）；相邻框净间距 `>= 2.5mm`；页脚 QR 边长 `>= 20mm`、静区 `>= 2mm`，印可读 `page_id` 与页序。预设参数以 `preset.rs` 常量为准：`pen_a4` 8×9（`prompt_em_mm=4.6`）、`brush_a4` 4×5（6.0）、`patch_a4` 5×6（5.0）。
+4. **模板安全几何（单测断言）**：A4 `210×297mm`；四角定位块外缘距纸边 `>= 12mm` 且与书写框黑线净距不相连；提示条净高 `>= 4.5mm`（框内除浅灰虚线参考线外全空）；相邻框净间距 `>= 2.5mm`；页脚 QR 边长 `>= 20mm`、静区 `>= 2mm`，印可读 `page_id` 与页序。预设参数以 `preset.rs` 常量为准：`pen_a4` 8×9（`prompt_em_mm=4.6`）、`brush_a4` 4×5（6.0）、`patch_a4` 5×6（5.0）。
 
 ## 4. 零 OCR 映射、不可变 ID 与增量存储
 
@@ -86,13 +88,19 @@
 ## 7. UI 视觉规范（写 UI 前重读）
 
 - **意象与禁令**：硬笔练习簿与文具桌面，用户笔迹为主角。禁奶油米色+赤陶橙默认配色、金融后台风、SaaS 卡片墙、全大写英文眉标、装饰性 `→` 箭头。
-- **色彩 Token**：`paper #F4F6F3` 背景、`sheet #FFFFFF` 面板、`rule #D9E1DC` 细线、`pine #1F4D3A` 主色、`ink #1E2A32` 正文、`muted #66736E` 次要、`#B4382C` 朱砂（仅错误/缺字点缀）、`#9AD6D8` 浅青参考线。
-- **布局与排版**：窗口推荐 `1200×780`（最小 `1060×680`）；顶栏 `52px`、左侧栏 `216px`（四步导航不加大号 01/02 装饰）、表单左对齐最大宽 `720px`。正文 13–14px、标题 22px、辅助文字 `>=12px`；圆角分级（面板 6 / 控件 4 / 字格 3）；间距 4px 步进；边框分层代替重阴影。
-- **文案与署名**：滑块叫「大小 / 高低 / 左右位置 / 字间距」，候选叫「第 1 次 / 第 2 次」；按钮与反馈复用同一动词（「生成字帖 PDF」→「字帖 PDF 已生成」，补字统一叫「收进字库」）；错误不道歉，直说原因与下一步。作者骆庚、仓库 `https://github.com/luo-geng/font_builder`：界面左栏底部常驻软件简介、作者与仓库地址（含打开/复制）。
+- **色彩 Token**：`paper #F4F6F3` 背景、`sheet #FFFFFF` 面板、`rule #D9E1DC` 细线、`pine #1F4D3A` 主色、`ink #1E2A32` 正文、`muted #66736E` 次要、`#B4382C` 朱砂（仅错误/缺字点缀）、`#9AD6D8` 浅青参考线（仅用于屏幕校样稿纸/检查器画布，纸面参考线为浅灰虚线基线 `#CCCCCC`、副线 `#DCDCDC`）。
+- **滚动条**：全局 `scrollbar_mode = ScrollbarMode::Always` 在 `theme.rs` 设定（默认 `Scrolling` 在 macOS 自动隐藏下几乎看不见）；GPUI 裸 `overflow_y_scroll()` 与 `uniform_list` 自身不画滚动条，新增滚动区必须把持久 `ScrollHandle` / `UniformListScrollHandle` 同时 `.track_scroll(&handle)` 和 `.vertical_scrollbar(&handle)`（`component::scroll::ScrollableElement`），右侧配 `pr(px(12.))` 给滑块留位；`uniform_list` 的 `.track_scroll` 加在 `UniformList` 上、`vertical_scrollbar` 加在外层容器 `div` 上，内容不溢出时 `Scrollbar` 自动隐藏。回归测试 `tests/scrollbars.rs`。
+- **布局与排版**：窗口推荐 `1200×780`（最小 `1060×680`）；顶栏 `52px`、左侧栏 `216px`（四步导航不加大号 01/02 装饰）、表单左对齐最大宽 `720px`。正文 13–14px、标题 22px、辅助文字 `>=12px`；圆角分级（面板 6 / 控件 4 / 字格 3）；间距 4px 步进；边框分层代替重阴影。左栏四步导航用 `nav_step_btn` 书签样式（选中浅松绿底 + 左侧松绿胶囊条 + 自定义子视图左对齐，**固定 36px 等高**，步骤 hint 放顶栏副标题，严禁在选中项下动态插行撑高其它导航）；`Button` 放进纵向 `flex_col` 默认会被交叉轴 stretch 成全宽灰条，自然宽按钮一律放进横向 `flex`/`flex_wrap` 行容器（或 `.items_start()`）并加 `.flex_none()`；给 `Button` 塞自定义多行子视图会被其单行内容区裁切，多行格子改用标准 `toggle_btn` 单行按钮。「印字帖」采用左「字」右「纸与打印」工作台布局：左列输入框 + 四行标签对齐的加字网格（`英文数字 / 简体 / 繁体 / 符号`），右列纸样卡正下方紧跟全宽主按钮 `btn-generate-pdf`（首屏常驻，小窗口也不被埋）。
+- **文案与署名**：滑块叫「大小 / 高低 / 左右位置 / 字间距」，候选叫「第 1 次 / 第 2 次」；按钮与反馈复用同一动词（「生成字帖 PDF」→「字帖 PDF 已生成」，补字统一叫「收进字库」）；错误不道歉，直说原因与下一步。作者骆庚、仓库 `https://github.com/luo-geng/font_builder`、建议反馈邮箱 `rogan.luo@qq.com`：界面左栏底部常驻软件简介、反馈与作者合并为一行 `justify_between` 左右两组（左：`反馈：` + GitHub 图标直达 `issues` 页 + 邮箱图标点击复制邮箱；右：`作者：` + 主页小房子图标点击打开 `https://u-map.cn` + `骆庚`；12px `INK` 墨色，图标按钮 22×22；点邮箱后该行固定行高原地显示松绿「已复制邮箱：rogan.luo@qq.com」1.6 秒还原，不常驻邮箱地址与单独复制按钮）。
+- **新建项目入口、分类字库与文案**：
+  - **新建项目入口三处**（不得只在 `project.is_none()` 时出现）：顶栏常驻「新建项目」（`btn-top-new-project`）与「打开项目」（`btn-top-open-project`）；未打开项目时「起名字」页的新建表单；已打开项目时「起名字」页的「新建项目」（`btn-name-new-project`）。进入新建表单用 `show_new_project_form` 切换（不关当前 `project`），已打开项目时表单顶部提供「返回当前项目」（`btn-cancel-new-project`）取消；`attach_project` 成功后复位 `show_new_project_form = false`。
+  - **无书写进度概念**：工程字库默认就是分类分级全套字，**与是否生成过字帖、`template_map.json` 格子数无关**。界面严禁出现书写进度条、「目标」「书写进度」「已写好 X / 字帖已排 Y」「当前 K 格」等进度或格数汇总；左栏只显示当前项目名与四步导航，项目信息页只列名称与位置，`refresh_from_project` 只读 `glyphs.json` 不读 `template_map.json`（不存 `printed_chars` / `progress_anim`）。单格状态用视觉区分即可：已写格显示手迹缩略图，未写格显示浅灰参照字与右下角小「缺」标。
+  - **「看字导出」按分类分级展示**：网格全集由 `logic::library_pool_chars(&glyphs)` 提供——顺序拼接去重 `ascii_alnum_set`（62）→ `hanzi_simp_common`（一级 3500）→ `hanzi_tgh_level2`（二级 3000）→ `hanzi_tgh_level3`（三级 1605）→ `hanzi_trad_ext`（繁体 6444）→ `symbol_set`，末尾再追加字库中已写但不在内置池的其它字符（如拍照补的字），**每个码点只出现一次**（约 1.1 万字）。筛选按钮 `Filter::{All, AlphaNum, Level1, Level2, Level3, Trad, Symbol}`（标签：全部/英文数字/一级/二级/三级/繁体/符号）：一/二/三级按对应简体通规字池成员判定（`LazyLock<HashSet>` O(1) 查询）、繁体只匹配**繁体专属字**（`TRAD_ONLY_SET` = `hanzi_trad_ext` 去掉通规简体 8105 字池后的 3035 字）、英文数字为 ASCII 字母数字、符号为非汉字非标点空白；简繁同形字（如山、人）只在一/二/三级简体分级中出现，不在「繁体」里重复展示（不引入简繁转换表）。「全部」列表缓存只在 `glyphs_rev` 或 `filter` 变化时重算，缩略图仅在 `uniform_list` 可见行按需生成并走 LRU。
+  - **「印字帖」加字分类与官方字表链接**：快捷加字按四行标签对齐网格（标签列宽 60px：`英文数字 / 简体 / 繁体 / 符号`）——英文数字（`ascii_alnum_set` 62）、简体按官方三级（`一级 +100`/`一级 +300` 用 `hanzi_simp_common`，`二级 +100` 用 `hanzi_tgh_level2`，`三级 +100` 用 `hanzi_tgh_level3`）、繁体（`常用 +100`/`常用 +300` 用 `hanzi_trad_common`，`扩展 +100` 用 `hanzi_trad_ext`）、符号（`symbol_set` 与 `zh_punctuation_set`），全走 `append_new_chars` 复用去重与连点累加；「清空输入框」（`qa-clear`）放在输入框标题行右侧。**规范汉字表参考链接**：新建表单与「印字帖」快捷加字标题右侧均提供入口（`btn-open-tgh-name` / `btn-open-tgh-print`），用 `cx.open_url` 打开中国政府网官方原文 `https://www.gov.cn/zwgk/2013-08/19/content_2469793.htm`（常量 `TGH_OFFICIAL_URL`），不往 PDF 页脚塞中文或长链接（页脚仅 Helvetica 且受 QR/定位几何约束）。新建项目按钮 id 统一用 `btn-create-small` 调无参 `create_project`（预填 `starter_chars` = 62 英文数字 + 一级字频前 300 共 362 字，不设多档选择）。
 - **退出行为**：`main.rs` 启动调 `setup_quit_behavior` 与 `window.activate_window()` 前置激活。原生关闭按钮（Mac 左上红叉 / 其他右上 ×）在 `on_window_closed`（`Subscription` 必须 `.detach()`）检测 `windows().is_empty()` 后 `cx.quit()`；`cmd-q`/`ctrl-q` 绑定 `QuitApp` 调 `cx.quit()`。**不加菜单退出项，不加界面退出按钮**。
 - **校样面板交互**：入口在「收手迹」页（按钮/拖图/粘贴照片）与检查器「拍照重写这个字」（预填当前字）。左列字符输入（1 字符）+ 原图小图 + 选图/粘贴按钮；右列基线稿纸 + 四滑块 + 恢复推荐位置；底部范字「山、河」同基线对比横条；非单字符在面板内红字报错不关面板。HEIC 明确报错并指引截图粘贴。
-- **动效规范**：仅用 GPUI 原生 `.with_animation(id, Animation::new(...).with_easing(...), ...)`（默认 `oneshot` 自动尊重系统 `reduce_motion`）。只限三处：① 落墨显影（280ms 笔迹墨层透明度 0.08→1.0，纸与线不动、位置第 0 帧即在基线上）；② 铺纸入场（覆盖层打开 200–220ms 淡入，**关闭立即消失**）；③ 定位回执（左栏进度条 320ms + 新字格松绿细框 900ms 渐隐，`just_added_char` 切换选中即清）。禁四步切换过渡、禁循环动画、禁每帧重光栅化/解析 SVG 做动画、禁把落盘放动画回调。
-- **图标规范**：源文件 `assets/icon.svg`（松绿底 + 微斜纸 + 浅青线 + 手写前倾 `ɑ`；内孔与外轮廓**反向绕行**保证非零环绕镂空）。改后跑 `cargo run -p core-vector --example export_icon -- assets/icon.svg assets` 同步重生成 `icon.png`、`icon.ico` 一并提交，并目检小尺寸。
+- **动效规范**：仅用 GPUI 原生 `.with_animation(id, Animation::new(...).with_easing(...), ...)`（默认 `oneshot` 自动尊重系统 `reduce_motion`）。只限三处：① 落墨显影（280ms 笔迹墨层透明度 0.08→1.0，纸与线不动、位置第 0 帧即在基线上）；② 铺纸入场（覆盖层打开 200–220ms 淡入，**关闭立即消失**）；③ 定位回执（新字格松绿细框 900ms 渐隐，`just_added_char` 切换选中即清）。禁四步切换过渡、禁循环动画、禁每帧重光栅化/解析 SVG 做动画、禁把落盘放动画回调。
+- **图标规范**：源文件 `assets/icon.svg`（松绿底 + 微斜纸 + 浅青线 + 手写前倾 `ɑ`，此处浅青为图标装饰色，与纸面浅灰虚线参考线无关；内孔与外轮廓**反向绕行**保证非零环绕镂空）。改后跑 `cargo run -p core-vector --example export_icon -- assets/icon.svg assets` 同步重生成 `icon.png`、`icon.ico` 一并提交，并目检小尺寸。
 
 ## 8. 验证红线
 

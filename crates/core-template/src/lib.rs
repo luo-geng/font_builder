@@ -7,8 +7,9 @@ pub mod preset;
 pub mod prompt_font;
 
 pub use charset::{
-    ascii_set, dedupe_writable, hanzi_level1, hanzi_level1_all, is_writable_char, paginate_chars,
-    zh_punctuation_set,
+    ascii_alnum_set, ascii_punct_set, ascii_set, dedupe_writable, hanzi_level1, hanzi_level1_all,
+    hanzi_simp_common, hanzi_simp_tgh_all, hanzi_tgh_level2, hanzi_tgh_level3, hanzi_trad_common, hanzi_trad_ext, is_writable_char,
+    paginate_chars, symbol_set, zh_punctuation_set,
 };
 pub use ids::{decode_qr_payload, encode_qr_payload, next_page_id};
 pub use pdf::{GeneratedBatch, PROMPT_FONT_TTF, build_template_pdf_bytes, generate_template_pdf};

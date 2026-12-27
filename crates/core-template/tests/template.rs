@@ -74,6 +74,70 @@ fn charset_exact_values_and_pagination() {
 }
 
 #[test]
+fn layered_charset_pools_are_clean_and_have_prompt_outlines() {
+    use core_template::{
+        PROMPT_FONT_TTF, ascii_alnum_set, hanzi_simp_common, hanzi_simp_tgh_all, hanzi_tgh_level2,
+        hanzi_tgh_level3, hanzi_trad_common, hanzi_trad_ext, symbol_set,
+    };
+    let face = ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).unwrap();
+    let assert_promptable = |pool: &[char]| {
+        for &ch in pool {
+            assert!(core_template::is_writable_char(ch), "池中含不可写空白字符 {ch:?}");
+            assert!(face.glyph_index(ch).is_some_and(|g| g.0 != 0), "字「{ch}」(U+{:04X}) 提示字体无轮廓", ch as u32);
+        }
+    };
+
+    let simp_common = hanzi_simp_common();
+    assert_eq!(simp_common.len(), 3500, "简体常用池应为通规一级 3500 全集");
+    assert_eq!(simp_common.iter().collect::<HashSet<_>>().len(), 3500);
+    assert_eq!(simp_common.iter().copied().collect::<HashSet<_>>(), hanzi_level1_all().into_iter().collect::<HashSet<_>>());
+    assert_eq!(simp_common[0], '的', "字频排序后首字应为「的」而非笔画最少的「一」");
+    assert_promptable(&simp_common);
+
+    let simp_all = hanzi_simp_tgh_all();
+    assert_eq!(simp_all.len(), 8105, "通规一 3500 + 二 3000 + 三 1605 = 8105");
+    assert_eq!(simp_all[..3500], simp_common[..], "扩展池必须以常用池为前缀");
+    assert_promptable(&simp_all);
+
+    // 官方三级字表独立字池：互不重叠，拼接恰好是通规 8105
+    let l2 = hanzi_tgh_level2();
+    let l3 = hanzi_tgh_level3();
+    assert_eq!(l2.len(), 3000);
+    assert_eq!(l3.len(), 1605);
+    let l1_set: HashSet<char> = simp_common.iter().copied().collect();
+    assert!(l2.iter().all(|c| !l1_set.contains(c)) && l3.iter().all(|c| !l1_set.contains(c)));
+    assert!(!l2.iter().any(|c| l3.contains(c)), "二级与三级字表不应有交集");
+    let mut joined = simp_common.clone();
+    joined.extend_from_slice(&l2);
+    joined.extend_from_slice(&l3);
+    assert_eq!(joined, simp_all, "一级 + 二级 + 三级应正好拼成通规全量池");
+    assert_promptable(&l2);
+    assert_promptable(&l3);
+
+    let trad_common = hanzi_trad_common();
+    assert_eq!(trad_common.len(), 5401, "Big5 常用区应恰好 5401 字");
+    for ch in ['國', '學', '體', '愛'] {
+        assert!(trad_common.contains(&ch), "繁体常用池缺少 {ch}");
+    }
+    assert_promptable(&trad_common);
+
+    let trad_ext = hanzi_trad_ext();
+    assert!(trad_ext.len() > trad_common.len() && trad_ext.len() < 8000);
+    assert_eq!(trad_ext[..trad_common.len()], trad_common[..], "繁体扩展池必须以繁体常用池为前缀");
+    assert_promptable(&trad_ext);
+
+    let alnum = ascii_alnum_set();
+    assert_eq!(alnum.len(), 62);
+    assert!(alnum.iter().all(|c| c.is_ascii_alphanumeric()));
+    assert_promptable(&alnum);
+
+    let syms = symbol_set();
+    assert!(syms.len() >= 70);
+    assert!(syms.contains(&'，') && syms.contains(&',') && syms.contains(&'！'));
+    assert_promptable(&syms);
+}
+
+#[test]
 fn qr_payload_roundtrip_and_format_guard() {
     let s = encode_qr_payload("1a2b3c4d", "H1-20261226-1a2b-007");
     assert_eq!(decode_qr_payload(&s), Some(("1a2b3c4d".into(), "H1-20261226-1a2b-007".into())));

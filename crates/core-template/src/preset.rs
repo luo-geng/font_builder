@@ -10,8 +10,21 @@ pub const A4_H_MM: f64 = 297.0;
 pub const CANONICAL_W: u32 = 2480;
 pub const CANONICAL_H: u32 = 3508;
 
-/// 提示用浅青色参考线 `#D8F6FA`：R=216 接近纸白，保证在红通道提笔画时掉色。
-pub const GUIDE_RGB: (f32, f32, f32) = (216.0 / 255.0, 246.0 / 255.0, 250.0 / 255.0);
+/// 副参考线颜色 `#DCDCDC`（中性浅灰，R=G=B=220，供 50% 横/竖中线）：比基线更浅更疏，安静退后不抢笔迹。
+/// R=220 远高于扫描判墨阈值（约 170），彩色/灰度扫描判白消失。
+pub const GUIDE_RGB: (f32, f32, f32) = (220.0 / 255.0, 220.0 / 255.0, 220.0 / 255.0);
+/// 落笔基线颜色 `#CCCCCC`（中性浅灰，R=G=B=204，供 76% 横基线）：黑度约 20%，比副线深一档，人眼一眼认出落笔基准。
+/// 黑白打印驱动无论按亮度还是 min 通道转灰都得 204（不会出现浅青被冲淡成 237.5 只剩 6.8% 黑度断线的问题），
+/// 扫描后 R 比值约 0.83–0.88 仍高于 0.72 阈值，稳定判白消失。
+pub const GUIDE_BASELINE_RGB: (f32, f32, f32) = (204.0 / 255.0, 204.0 / 255.0, 204.0 / 255.0);
+/// 参考线统一线宽（mm）：0.28mm 不低于激光打印机半色调网点间距（0.2–0.3mm），保证显影不断线。
+pub const GUIDE_WIDTH_MM: f64 = 0.28;
+/// 副参考线虚线参数（mm）：段短、间隔大，减少与手写笔画的视觉重叠。
+pub const GUIDE_DASH_MM: f64 = 1.6;
+pub const GUIDE_GAP_MM: f64 = 1.4;
+/// 落笔基线虚线参数（mm）：段稍长、间隔稍小，方便连续对准字底落笔。
+pub const GUIDE_BASELINE_DASH_MM: f64 = 2.4;
+pub const GUIDE_BASELINE_GAP_MM: f64 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MmRect {

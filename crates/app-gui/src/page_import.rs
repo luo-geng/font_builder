@@ -1,3 +1,4 @@
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -54,7 +55,7 @@ impl StudioApp {
             );
         } else {
             let summary = format!("一共读到 {} 页：{} 页可以入库，{} 页需要你确认。", total_ok + total_bad, total_ok, total_bad);
-            let mut list = div().id("import-page-list").flex_1().overflow_y_scroll().flex().flex_col().gap_2();
+            let mut list = div().id("import-page-list").flex_1().overflow_y_scroll().track_scroll(&self.import_list_scroll).vertical_scrollbar(&self.import_list_scroll).pr(px(12.)).flex().flex_col().gap_2();
 
             for (bi, batch) in self.import_batches.iter().enumerate() {
                 for (pi, p) in batch.pages.iter().enumerate() {

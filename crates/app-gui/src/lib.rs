@@ -1,4 +1,5 @@
 use gpui_kit::prelude::*;
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::*;
 
 mod actions;
@@ -17,9 +18,16 @@ pub mod theme;
 mod ui_parts;
 
 pub use logic::{Filter, Step};
-pub use studio::{StudioApp, starter_daily_chars, starter_small_chars};
+pub use studio::{StudioApp, starter_chars};
 
 gpui_kit::actions!(app_gui, [QuitApp]);
+
+// GitHub 官方 Octocat 标识（24×24 矢量路径），左栏作者旁作仓库直达图标，点击打开仓库。
+const GITHUB_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>"##;
+// 信封描边图标（24×24 网格，松绿描边），与 GitHub 图标构成同一视觉量级的联系方式标识。
+const ENVELOPE_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="#1F4D3A" stroke-width="1.8"/><path d="m3 7 9 6 9-6" fill="none" stroke="#1F4D3A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+// 小房子主页图标（24×24 网格，松绿描边），作者旁点击直达个人主页。
+const HOME_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="none" stroke="#1F4D3A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 22v-8h6v8" fill="none" stroke="#1F4D3A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
 /// 统一注册「关闭窗口即退出」与快捷键退出（不加菜单、不在界面额外放按钮）：
 /// - 原生窗口关闭按钮（macOS 左上角红叉，Windows / Linux 右上角 ×）：关闭最后一个窗口时退出整个进程，
@@ -47,21 +55,33 @@ use ui_parts::*;
 
 impl StudioApp {
     fn render_top_bar(&self, cx: &mut Context<Self>) -> Div {
+        // 未打开项目时导出按钮退为描边样式，不让禁用的深绿块压在顶栏抢视觉
+        let export_btn: gpui_kit::component::button::Button = if self.project.is_some() {
+            primary_btn("btn-export-font", "导出字体 (.ttf)", self.busy)
+                .on_click(cx.listener(|this, _, _, cx| this.pick_export_ttf(cx)))
+        } else {
+            compact_btn("btn-export-font", "导出字体 (.ttf)", true)
+        };
+
         div()
             .w_full().h(px(52.)).px(px(20.))
             .bg(rgb(SHEET)).border_b_1().border_color(rgb(RULE))
-            .flex().items_center().justify_between()
+            .flex().items_center().justify_between().gap_4()
             .child(
-                div().flex().items_center().gap_3()
-                    .child(img(crate::render_img::app_icon_image()).w(px(30.)).h(px(30.)))
-                    .child(div().text_size(px(19.)).text_color(rgb(PINE)).font_weight(FontWeight::SEMIBOLD).child("手写字体工坊"))
-                    .child(muted_text(self.project.as_ref().map(|p| format!("{} · {}", p.meta.family_zh, p.meta.ps_name)).unwrap_or_else(|| "本地离线 · 零 OCR".into()))),
+                div().flex_1().min_w(px(0.)).overflow_hidden().flex().items_center().gap_3()
+                    .child(img(crate::render_img::app_icon_image()).flex_none().w(px(28.)).h(px(28.)))
+                    .child(div().flex_none().text_size(px(18.)).text_color(rgb(PINE)).font_weight(FontWeight::SEMIBOLD).child("手写字体工坊"))
+                    .child(div().flex_none().w(px(1.)).h(px(16.)).bg(rgb(RULE)))
+                    .child(div().min_w(px(0.)).overflow_hidden().child(muted_text(self.step.hint()))),
             )
             .child(
-                div().flex().items_center().gap_3()
-                    .when(self.busy, |this| this.child(div().text_size(px(12.)).text_color(rgb(PINE)).child("后台处理中，界面仍可操作…")))
-                    .child(primary_btn("btn-export-font", "导出字体 (.ttf)", self.busy || self.project.is_none())
-                        .on_click(cx.listener(|this, _, _, cx| this.pick_export_ttf(cx)))),
+                div().flex_none().flex().items_center().gap_2()
+                    .when(self.busy, |this| this.child(div().text_size(px(12.)).text_color(rgb(PINE)).child("处理中…")))
+                    .child(compact_btn("btn-top-open-project", "打开项目", self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_project_dialog(cx))))
+                    .child(compact_btn("btn-top-new-project", "新建项目", self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_new_project_form(cx))))
+                    .child(export_btn),
             )
     }
 
@@ -81,66 +101,127 @@ impl StudioApp {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let mut steps_col = div().flex().flex_col().gap_2();
+        let mut steps_col = div().flex().flex_col().gap_1();
         for s in NavStep::ALL {
             let active = self.step == s;
-            let btn = toggle_btn(SharedString::from(format!("nav-{}", s.label())), s.label(), false, active);
-            steps_col = steps_col.child(
-                div().w_full().flex().flex_col().gap_1()
-                    .child(btn.w_full().on_click(cx.listener(move |this, _, _, cx| {
+            // 每项外层固定高度并叠左侧松绿书签指示条，选中/未选中行高完全一致、切页不跳动
+            let item = div().w_full().h(px(36.)).relative().flex().items_center()
+                .child(nav_step_btn(SharedString::from(format!("nav-{}", s.label())), s.label(), active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.persist_live_adjust(cx);
                         this.step = s;
                         cx.notify();
                     })))
-                    .when(active, |d| d.child(muted_text(s.hint()))),
-            );
+                .when(active, |d| {
+                    d.child(div().absolute().left(px(4.)).top(px(8.)).w(px(3.)).h(px(20.)).rounded_full().bg(rgb(PINE)))
+                });
+            steps_col = steps_col.child(item);
         }
-
-        let (done_cnt, target_cnt) = (crate::logic::done_char_count(&self.glyphs), self.target_chars.len());
-        let ratio = if target_cnt > 0 { (done_cnt as f32 / target_cnt as f32).min(1.0) } else { 0.0 };
-        let progress_label = if target_cnt > 0 {
-            format!("已写好 {done_cnt} / 目标 {target_cnt} 字")
-        } else {
-            format!("字库已有 {done_cnt} 字")
-        };
 
         let sidebar = div()
             .w(px(216.)).h_full().bg(rgb(SHEET)).border_r_1().border_color(rgb(RULE))
             .flex().flex_col().justify_between().p(px(14.))
             .child(
-                div().flex().flex_col().gap_3()
+                div().flex().flex_col().gap_4()
                     .child(
-                        div().w_full().px(px(6.)).py(px(8.)).flex().flex_col().gap_2()
-                            .child(div().text_size(px(14.)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child(
-                                self.project.as_ref().map(|p| p.meta.family_zh.clone()).unwrap_or_else(|| "还没有打开字体项目".into()),
-                            ))
-                            .child(muted_text(progress_label))
-                            .child(div().w(px(170.)).h(px(4.)).bg(rgb(RULE)).rounded_full()
-                                .child(sidebar_progress_bar(ratio, self.progress_anim))),
+                        div().w_full().px(px(4.)).py(px(6.)).flex().flex_col()
+                            .child(div().text_size(px(14.)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM)
+                                .child(self.project.as_ref().map(|p| p.meta.family_zh.clone()).unwrap_or_else(|| "还没有打开项目".into()))),
                     )
                     .child(steps_col),
             )
             .child(
                 div().pt_2().flex().flex_col().gap_2()
-                    .child(outline_btn("btn-open-help", "打印和扫描小贴士", false)
-                        .on_click(cx.listener(|this, _, _, cx| { this.show_help_overlay = true; cx.notify(); })))
                     .child(
-                        div().border_t_1().border_color(rgb(RULE)).pt_2().flex().flex_col().gap_1()
-                            .child(div().flex().items_center().gap_2()
-                                .child(img(crate::render_img::app_icon_image()).w(px(20.)).h(px(20.)))
-                                .child(div().text_size(px(12.)).text_color(rgb(PINE)).font_weight(FontWeight::MEDIUM)
-                                    .child(format!("手写字体工坊 v{}", env!("CARGO_PKG_VERSION")))))
-                            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("把纸上的手写字做成能安装打字的字体。不自动猜字，全程本地离线。"))
-                            .child(div().text_size(px(12.)).text_color(rgb(INK)).child("作者：骆庚"))
-                            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("github.com/luo-geng/font_builder"))
-                            .child(div().flex().gap_2().pt_1()
-                                .child(outline_btn("btn-open-repo", "打开仓库", false)
-                                    .on_click(|_, _, cx| cx.open_url("https://github.com/luo-geng/font_builder")))
-                                .child(outline_btn("btn-copy-repo", "复制地址", false)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string("https://github.com/luo-geng/font_builder".into()));
-                                        this.set_status("已复制仓库地址：https://github.com/luo-geng/font_builder", false, cx);
-                                    })))),
+                        div().flex().items_center()
+                            .child(compact_btn("btn-open-help", "打印和扫描小贴士", false)
+                                .on_click(cx.listener(|this, _, _, cx| { this.show_help_overlay = true; cx.notify(); }))),
+                    )
+                    .child(
+                        div().border_t_1().border_color(rgb(RULE)).pt_3().flex().flex_col()
+                            // ① 产品标识行：图标 + 名称 + 版本号同一基线层级
+                            .child(
+                                div().flex().items_center().gap_2()
+                                    .child(img(crate::render_img::app_icon_image()).w(px(20.)).h(px(20.)))
+                                    .child(div().text_size(px(13.)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child("手写字体工坊"))
+                                    .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(format!("v{}", env!("CARGO_PKG_VERSION")))),
+                            )
+                            // ② 一句话简介：与标题拉开 4px，安静退后
+                            .child(
+                                div().pt_1().text_size(px(12.)).text_color(rgb(MUTED))
+                                    .child("把纸上的手写字做成能安装打字的字体，不自动猜字，全程本地离线。"),
+                            )
+                            // ③ 一行铺两行组：左「反馈：+ GitHub/邮箱图标」，右「作者：+ 主页图标 + 骆庚」，justify_between 中间留白
+                            .child({
+                                let row = div().pt_2().h(px(26.)).flex().items_center();
+                                if self.email_copied {
+                                    row.child(
+                                        div().text_size(px(12.)).text_color(rgb(PINE))
+                                            .font_weight(FontWeight::MEDIUM).whitespace_nowrap()
+                                            .child("已复制邮箱：rogan.luo@qq.com"),
+                                    )
+                                } else {
+                                    row.justify_between()
+                                        .child(
+                                            div().flex().items_center().gap_1()
+                                                .child(div().text_size(px(12.)).text_color(rgb(INK)).child("反馈："))
+                                                .child(
+                                                    gpui_kit::component::button::Button::new("btn-github-issues")
+                                                        .text()
+                                                        .accessibility_label("前往 GitHub Issues 反馈问题")
+                                                        .w(px(22.)).h(px(22.)).rounded(px(4.))
+                                                        .on_click(|_, _, cx| cx.open_url("https://github.com/luo-geng/font_builder/issues"))
+                                                        .child(
+                                                            div().w(px(22.)).h(px(22.)).flex().items_center().justify_center()
+                                                                .child(svg().data(GITHUB_ICON_SVG).w(px(15.)).h(px(15.)).text_color(rgb(INK))),
+                                                        ),
+                                                )
+                                                .child(
+                                                    gpui_kit::component::button::Button::new("btn-copy-email")
+                                                        .text()
+                                                        .accessibility_label("复制反馈邮箱")
+                                                        .w(px(22.)).h(px(22.)).rounded(px(4.))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.write_to_clipboard(ClipboardItem::new_string("rogan.luo@qq.com".into()));
+                                                            this.email_copied = true;
+                                                            this.email_copy_seq += 1;
+                                                            let seq = this.email_copy_seq;
+                                                            let me = cx.entity();
+                                                            cx.spawn(async move |_weak, acx: &mut gpui_kit::AsyncApp| {
+                                                                acx.background_executor().timer(std::time::Duration::from_millis(1600)).await;
+                                                                me.update(acx, |this, cx| {
+                                                                    if this.email_copy_seq == seq {
+                                                                        this.email_copied = false;
+                                                                        cx.notify();
+                                                                    }
+                                                                });
+                                                            }).detach();
+                                                            this.set_status("已复制邮箱：rogan.luo@qq.com", false, cx);
+                                                        }))
+                                                        .child(
+                                                            div().w(px(22.)).h(px(22.)).flex().items_center().justify_center()
+                                                                .child(svg().data(ENVELOPE_ICON_SVG).w(px(15.)).h(px(15.)).flex_none().text_color(rgb(PINE))),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div().flex().items_center().gap_1()
+                                                .child(div().text_size(px(12.)).text_color(rgb(INK)).child("作者："))
+                                                .child(
+                                                    gpui_kit::component::button::Button::new("btn-open-homepage")
+                                                        .text()
+                                                        .accessibility_label("打开作者主页 u-map.cn")
+                                                        .w(px(22.)).h(px(22.)).rounded(px(4.))
+                                                        .on_click(|_, _, cx| cx.open_url("https://u-map.cn"))
+                                                        .child(
+                                                            div().w(px(22.)).h(px(22.)).flex().items_center().justify_center()
+                                                                .child(svg().data(HOME_ICON_SVG).w(px(15.)).h(px(15.)).text_color(rgb(PINE))),
+                                                        ),
+                                                )
+                                                .child(div().text_size(px(12.)).text_color(rgb(INK)).child("骆庚")),
+                                        )
+                                }
+                            }),
                     ),
             );
         sidebar
@@ -150,9 +231,9 @@ impl StudioApp {
         modal_backdrop(
             div().flex().flex_col().gap_3()
                     .child(page_title("打印和扫描小贴士"))
-                    .child(body_text("1. 打印时用 A4 纸，100% 缩放或「适应页面」都可以，但不要裁掉页面四角的黑色小方块。"))
-                    .child(body_text("2. 写字时把字的底部落在格子里靠下的横基线附近，字的大小会照你纸上写的样子保留。"))
-                    .child(body_text("3. 推荐 300 DPI 灰度或彩色模式扫描。不要用 1-bit 黑白二值模式，容易丢掉浅色细笔道。"))
+                    .child(body_text("1. 打印时用 A4 纸，100% 缩放或「适应页面」都可以，但不要裁掉页面四角的黑色小方块。黑白打印机用普通「灰度/黑白」模式即可，不要开「纯黑白文本二值化/线条增强」模式。"))
+                    .child(body_text("2. 格子里的浅灰虚线是辅助参考线，靠下那条横虚线是落笔基线（字底落在它附近，大小和高低都会照纸面保留），扫描后会自动消失。"))
+                    .child(body_text("3. 推荐 300–600 DPI 彩色或 8-bit 灰度扫描。不要用 1-bit 黑白二值模式扫描，会把辅助线打成脏线。"))
                     .child(body_text("4. 想多写几次挑最好看的一笔？直接导入多张，默认会把新写法留作「第 2 次」，在单字检查器里一键切换。"))
                     .child(body_text("5. 临时只补一个字？在「收手迹」点「拍照补一个字」或直接拖入照片。别用红笔/橙笔写（红通道会把红色滤掉）；iPhone HEIC 照片先截图再粘贴。"))
                     .child(muted_text("提示字默认用霞鹜文楷（SIL Open Font License 1.1），也可在「印字帖」换本机其他字体；都只画矢量轮廓不嵌字体，任何阅读器都能显示。"))
@@ -235,16 +316,4 @@ pub(crate) fn overlay_center(card_content: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-/// 左栏进度条：收进新字时 320ms 平滑过渡宽度；平时静态渲染不播动画。
-fn sidebar_progress_bar(ratio: f32, anim: Option<(f32, f32)>) -> AnyElement {
-    let bar = div().w(px(170. * ratio)).h(px(4.)).bg(rgb(PINE)).rounded_full();
-    match anim.filter(|(a, b)| (a - b).abs() > 0.0001) {
-        Some((from_r, to_r)) => bar.with_animation(
-            SharedString::from(format!("sidebar-progress-{to_r:.4}")),
-            Animation::new(std::time::Duration::from_millis(320)).with_easing(ease_in_out),
-            move |el: Div, d: f32| el.w(px(170. * (from_r + (to_r - from_r) * d))),
-        ).into_any_element(),
-        None => bar.into_any_element(),
-    }
-}
 

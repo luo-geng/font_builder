@@ -1,5 +1,6 @@
 //! 纸感字帖工作室色彩 Token 与 gpui-kit 主题初始化（遵循 AGENTS.md 第 7 节）。
 
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::{App, Hsla, px, rgb};
 
@@ -50,5 +51,8 @@ pub fn apply_theme(cx: &mut App) {
         t.radius_lg = px(6.0);
         t.shadow = false;
         t.font_size = px(13.0);
+        // 默认模式随系统自动隐藏（只在滚动瞬间出现随后淡出），用户看不到滚动条位置提示；
+        // 改为 Always 后内容超出视口时常驻显示，内容放得下时 Scrollbar 自身会自动隐藏。
+        t.scrollbar_mode = ScrollbarMode::Always;
     });
 }

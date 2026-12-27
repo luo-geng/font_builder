@@ -326,11 +326,6 @@ impl StudioApp {
         let svg = core_vector::write_glyph_svg(&stored_bez, core_vector::SVG_BASELINE_Y);
         let sha = sheet.source_sha256.clone();
         let had_before = existing.map(|e| e.candidates.len()).unwrap_or(0);
-        let old_ratio = {
-            let done = crate::logic::done_char_count(&self.glyphs);
-            let target = self.target_chars.len();
-            if target > 0 { done as f32 / target as f32 } else { 0.0 }
-        };
         self.spawn_bg(
             &format!("正在把「{ch}」收进字库……"),
             move || persist_photo_glyph(&project, ch, &svg, &sha, adv).map(|ord| (ch, ord)),
@@ -338,10 +333,6 @@ impl StudioApp {
                 Ok((ch, ord)) => {
                     this.photo_sheet = None;
                     this.refresh_from_project();
-                    let target = this.target_chars.len();
-                    let new_done = crate::logic::done_char_count(&this.glyphs);
-                    let new_ratio = if target > 0 { new_done as f32 / target as f32 } else { 0.0 };
-                    this.progress_anim = Some((old_ratio, new_ratio));
                     this.just_added_char = Some(ch);
                     this.selected_char = Some(ch);
                     this.pending_slider_sync = Some(ch);

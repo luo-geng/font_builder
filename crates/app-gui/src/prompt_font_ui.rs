@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
 
 use core_model::Project;
 use core_template::{
@@ -21,6 +22,7 @@ pub struct PromptFontPicker {
     pub sys_default: Option<LocalFontItem>,
     pub filter: Entity<InputState>,
     pub loading: bool,
+    pub scroll: ScrollHandle,
     pub _subs: Vec<Subscription>,
 }
 
@@ -30,7 +32,7 @@ impl StudioApp {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("输入字体名过滤（如：楷、Song、Noto）"));
         let sub = cx.subscribe(&filter, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify());
         self.prompt_font_picker = Some(PromptFontPicker {
-            fonts: Vec::new(), sys_default: None, filter, loading: true, _subs: vec![sub],
+            fonts: Vec::new(), sys_default: None, filter, loading: true, scroll: ScrollHandle::default(), _subs: vec![sub],
         });
         // 枚举系统字体目录在后台线程做，不卡界面；不占用全局 busy 锁，用户仍可先取消面板
         let me = cx.entity();
@@ -123,7 +125,7 @@ impl StudioApp {
                 })).into_any_element()
         });
 
-        let mut list = div().id("pfont-list").h(px(236.)).w_full().overflow_y_scroll().flex().flex_col().gap_1();
+        let mut list = div().id("pfont-list").h(px(236.)).w_full().overflow_y_scroll().track_scroll(&picker.scroll).vertical_scrollbar(&picker.scroll).pr(px(12.)).flex().flex_col().gap_1();
         if loading {
             list = list.child(muted_text("正在查找本机的中文字体……"));
         } else {

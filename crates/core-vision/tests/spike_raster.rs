@@ -40,7 +40,7 @@ fn hayro_renders_template_chinese_prompt_and_qr_decodes() {
     assert!((p.width as i32 - CANONICAL_W as i32).abs() <= 2, "宽度 {} != canonical {CANONICAL_W}", p.width);
     assert!((p.height as i32 - CANONICAL_H as i32).abs() <= 2, "高度 {} != canonical {CANONICAL_H}", p.height);
 
-    // 验证浅青参考线在红通道接近纸白（R 通道 ratio > 0.8），而黑框很暗
+    // 验证浅灰参考线在红通道接近纸白（R≈216）且呈虚线，黑框很暗
     let box0 = preset.box_rect_mm(0, 0);
     let inner = preset.inner_crop_mm(0, 0);
     let sx = p.width as f64 / 210.0;
@@ -52,11 +52,25 @@ fn hayro_renders_template_chinese_prompt_and_qr_decodes() {
         }
     }
     assert!(dark_inner_px < 30, "空格内切区不应有黑框污染，实测暗像素 {dark_inner_px}");
-    // 注意：内切框内部有浅青中线/基线，检查它们是否被保留在 R>200 的高 R 区间
-    let mid_y = ((box0.y_top + box0.h * 0.5) * sy) as u32;
-    let sample_x = (box0.x * sx) as u32 + 5; // 距内切左边界稍远但仍在框内
-    let r_on_guide = p.rgb[((mid_y * p.width + sample_x) * 3) as usize];
-    assert!(r_on_guide >= 190, "浅青参考线 R 值必须高（>=190 接近纸白），实测 {r_on_guide}（若接近 0 说明误用了纯青）");
+    // 浅灰虚线参考线窄带检查：副线 #DCDCDC(R≈220) 与基线 #CCCCCC(R≈204) 都要确实画出，且不出现深线、基线比副线深一档
+    let band_stats = |center_y: u32| -> (u8, usize) {
+        let (mut min_r, mut n) = (255u8, 0usize);
+        for y in center_y.saturating_sub(3)..=center_y + 3 {
+            for x in (inner.x * sx) as u32..(inner.right() * sx) as u32 {
+                let r = p.rgb[((y * p.width + x) * 3) as usize];
+                min_r = min_r.min(r);
+                if r < 238 { n += 1; }
+            }
+        }
+        (min_r, n)
+    };
+    let mid_y = ((box0.y_top + box0.h * 0.5) * sy).round() as u32;
+    let base_y_px = ((box0.y_top + box0.h * core_template::preset::BASELINE_FRAC_IN_BOX) * sy).round() as u32;
+    let (sub_min_r, sub_px) = band_stats(mid_y);
+    let (base_min_r, base_px) = band_stats(base_y_px);
+    assert!(sub_px > 40 && base_px > 40, "副线与基线窄带内都应渲染出虚线段像素: sub={sub_px}, base={base_px}");
+    assert!(sub_min_r >= 195 && base_min_r >= 180, "参考线必须保持高 R 浅灰: sub_min={sub_min_r}, base_min={base_min_r}");
+    assert!(base_min_r + 8 < sub_min_r, "落笔基线应比 50% 副线深一档方便辨认: base={base_min_r}, sub={sub_min_r}");
 
     // 验证中文提示字（霞鹜文楷子集）确实被画在提示条区域
     // 窗口覆盖基线上方与下方 1.5mm（标点如逗号的墨迹在基线下）

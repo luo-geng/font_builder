@@ -4,10 +4,11 @@ use std::sync::Arc;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::uniform_list;
 
-use core_model::{codepoint_key, parse_codepoint_key};
+use core_model::codepoint_key;
 
 use crate::logic::{Filter, Step, compute_missing, glyph_matches_filter};
 use crate::render_img::{render_inspector_paper, render_typing_strip, rgba_to_render_image};
@@ -27,9 +28,10 @@ struct CellUi {
 
 impl StudioApp {
     pub(crate) fn render_library_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (filtered, done_count, target_count) = self.filtered_library();
+        let filtered = self.filtered_library();
         let cols = if self.selected_char.is_some() { 5 } else { 8 };
 
+        // 按分类分级展示全套字（不设已写好/还缺进度筛选，不显示字数或格数汇总）
         let filter_bar = Filter::ALL.into_iter().fold(div().flex().flex_wrap().gap_1(), |row, f| {
             row.child(
                 toggle_btn(format!("filter-{}", f.label()), f.label(), false, self.filter == f)
@@ -37,16 +39,11 @@ impl StudioApp {
             )
         });
 
-        let filter_info = div().flex().flex_wrap().items_center().justify_between().gap_2().w_full()
-            .child(filter_bar)
-            .child(muted_text(format!("已写好 {done_count} 字{} · 当前 {} 格",
-                if target_count > 0 { format!(" / 目标 {target_count}") } else { String::new() }, filtered.len())));
-
         let grid = self.render_glyph_grid(filtered, cols, cx);
         let typing_bar = self.render_typing_bar(window, cx);
         let left_col = div()
             .flex_1().min_w(px(0.)).flex().flex_col().gap_3().min_h(px(0.))
-            .child(filter_info)
+            .child(filter_bar)
             .child(grid)
             .child(typing_bar);
         let inspector: Option<AnyElement> = self.selected_char.map(|ch| self.render_inspector(ch, cx));
@@ -54,32 +51,19 @@ impl StudioApp {
         div().size_full().flex().gap_4().p(px(16.)).overflow_hidden().child(left_col).children(inspector).into_any_element()
     }
 
-    /// 当前筛选条件下的字符序列与进度计数（带缓存，避免每帧重建大列表）。
-    fn filtered_library(&mut self) -> (Arc<Vec<char>>, usize, usize) {
-        let done_count = crate::logic::done_char_count(&self.glyphs);
-        let target_count = self.target_chars.len();
-
-        // 列表筛选只在字库版本、筛选条件、列数模式变化时重算；动画/悬停/无关重绘直接复用 Arc 切片
-        let filtered: Arc<Vec<char>> = match &self.lib_filter_cache {
-            Some((rev, f, has_sel, list)) if *rev == self.glyphs_rev && *f == self.filter && *has_sel == self.selected_char.is_some() => list.clone(),
+    /// 当前分类筛选下的全套字列表（只在字库版本或筛选类别变化时重算，与生成过多少字帖无关）。
+    fn filtered_library(&mut self) -> Arc<Vec<char>> {
+        match &self.lib_filter_cache {
+            Some((rev, f, list)) if *rev == self.glyphs_rev && *f == self.filter => list.clone(),
             _ => {
-                let mut all_chars = self.target_chars.clone();
-                let mut seen: std::collections::HashSet<char> = all_chars.iter().copied().collect();
-                let mut extra: Vec<char> = self.glyphs.keys().filter_map(|k| parse_codepoint_key(k)).collect();
-                extra.sort();
-                for ch in extra {
-                    if seen.insert(ch) { all_chars.push(ch); }
-                }
-                let list: Vec<char> = all_chars.into_iter().filter(|ch| {
-                    glyph_matches_filter(*ch, crate::logic::char_is_done(&self.glyphs, *ch), self.filter)
-                }).collect();
-                let arc = Arc::new(list);
-                self.lib_filter_cache = Some((self.glyphs_rev, self.filter, self.selected_char.is_some(), arc.clone()));
-                arc
+                let all_chars = crate::logic::library_pool_chars(&self.glyphs);
+                let list: Arc<Vec<char>> = Arc::new(all_chars.into_iter()
+                    .filter(|ch| glyph_matches_filter(*ch, self.filter))
+                    .collect());
+                self.lib_filter_cache = Some((self.glyphs_rev, self.filter, list.clone()));
+                list
             }
-        };
-
-        (filtered, done_count, target_count)
+        }
     }
 
     /// 字格网格：只渲染当前筛选列表；缩略图在 uniform_list 闭包内对可见行按需生成。
@@ -98,6 +82,7 @@ impl StudioApp {
                 .into_any_element()
         } else {
             div().flex_1().min_h(px(140.)).bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p_2()
+                .vertical_scrollbar(&self.library_grid_scroll)
                 .child(
                     uniform_list("glyph-uniform-list", row_count, move |range: Range<usize>, _w: &mut Window, app: &mut App| -> Vec<AnyElement> {
                         // 只对当前可见行生成缩略图（经真 LRU 缓存命中则直接复用）
@@ -163,7 +148,7 @@ impl StudioApp {
                             out.push(row.into_any_element());
                         }
                         out
-                    }).size_full(),
+                    }).track_scroll(&self.library_grid_scroll).size_full(),
                 )
                 .into_any_element()
         };

@@ -10,7 +10,7 @@ use core_vision::{PageOk, PageOutcome, PdfAnalysis, analyze_pdf_bytes, commit_pa
 
 use crate::logic::{Step, export_font_bytes, unique_project_dir};
 use crate::render_img::decode_png_render_image;
-use crate::studio::{PendingBatch, PendingPage, StudioApp, starter_daily_chars, starter_small_chars};
+use crate::studio::{PendingBatch, PendingPage, StudioApp, starter_chars};
 
 fn unique_pdf_path(project: &Project, preset: &Preset) -> PathBuf {
     let dir = project.root.join("templates_pdf");
@@ -85,13 +85,12 @@ fn analyze_files_sync(project: &Arc<Project>, paths: &[PathBuf]) -> Vec<PendingB
 }
 
 impl StudioApp {
-    pub fn create_project_with_choice(&mut self, daily: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn create_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let en = self.name_en.read(cx).value().to_string();
         let zh = self.name_zh.read(cx).value().to_string();
         let base = if zh.trim().is_empty() { en } else { zh };
         let dir = unique_project_dir(&self.save_dir, &base);
-        let initial = if daily { starter_daily_chars() } else { starter_small_chars() };
-        if let Err(e) = self.create_project_at(&dir, initial, window, cx) {
+        if let Err(e) = self.create_project_at(&dir, starter_chars(), window, cx) {
             self.set_status(format!("在 {} 创建项目失败：{e}", dir.display()), true, cx);
         }
     }
