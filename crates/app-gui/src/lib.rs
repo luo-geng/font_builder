@@ -45,16 +45,9 @@ use logic::Step as NavStep;
 use theme::{CINNABAR, INK, MUTED, PAPER, PINE, RULE, SHEET, SOFT_PINE_BG};
 use ui_parts::*;
 
-impl Render for StudioApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 后台任务完成后需要 Window 才能同步滑块值/创建输入框的操作在这里执行
-        if let Some(ch) = self.pending_slider_sync.take() {
-            self.select_char(ch, window, cx);
-        }
-        self.flush_pending_photo_open(window, cx);
-
-        // 顶栏
-        let top_bar = div()
+impl StudioApp {
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> Div {
+        div()
             .w_full().h(px(52.)).px(px(20.))
             .bg(rgb(SHEET)).border_b_1().border_color(rgb(RULE))
             .flex().items_center().justify_between()
@@ -69,11 +62,12 @@ impl Render for StudioApp {
                     .when(self.busy, |this| this.child(div().text_size(px(12.)).text_color(rgb(PINE)).child("后台处理中，界面仍可操作…")))
                     .child(primary_btn("btn-export-font", "导出字体 (.ttf)", self.busy || self.project.is_none())
                         .on_click(cx.listener(|this, _, _, cx| this.pick_export_ttf(cx)))),
-            );
+            )
+    }
 
-        // 底部常驻状态条（写动作对应结果，不弹一闪而过的提示）
+    fn render_status_bar(&self) -> gpui_kit::Stateful<Div> {
         let (status_text, is_err) = self.status.clone().unwrap_or_default();
-        let status_bar = div()
+        div()
             .id("status-bar")
             .w_full().min_h(px(34.)).px(px(20.)).py(px(6.))
             .bg(rgb(if is_err { 0xFBECEA } else { SOFT_PINE_BG }))
@@ -83,9 +77,10 @@ impl Render for StudioApp {
                 let path = self.last_exported_font.clone().unwrap();
                 d.child(outline_btn("btn-reveal-ttf", "打开字体所在文件夹", false)
                     .on_click(move |_, _, cx| cx.reveal_path(&path)))
-            });
+            })
+    }
 
-        // 左侧四步导航（Button 自带键盘焦点、无障碍与测试注册）
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let mut steps_col = div().flex().flex_col().gap_2();
         for s in NavStep::ALL {
             let active = self.step == s;
@@ -148,7 +143,37 @@ impl Render for StudioApp {
                                     })))),
                     ),
             );
+        sidebar
+    }
 
+    fn render_help_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        modal_backdrop(
+            div().flex().flex_col().gap_3()
+                    .child(page_title("打印和扫描小贴士"))
+                    .child(body_text("1. 打印时用 A4 纸，100% 缩放或「适应页面」都可以，但不要裁掉页面四角的黑色小方块。"))
+                    .child(body_text("2. 写字时把字的底部落在格子里靠下的横基线附近，字的大小会照你纸上写的样子保留。"))
+                    .child(body_text("3. 推荐 300 DPI 灰度或彩色模式扫描。不要用 1-bit 黑白二值模式，容易丢掉浅色细笔道。"))
+                    .child(body_text("4. 想多写几次挑最好看的一笔？直接导入多张，默认会把新写法留作「第 2 次」，在单字检查器里一键切换。"))
+                    .child(body_text("5. 临时只补一个字？在「收手迹」点「拍照补一个字」或直接拖入照片。别用红笔/橙笔写（红通道会把红色滤掉）；iPhone HEIC 照片先截图再粘贴。"))
+                    .child(muted_text("提示字默认用霞鹜文楷（SIL Open Font License 1.1），也可在「印字帖」换本机其他字体；都只画矢量轮廓不嵌字体，任何阅读器都能显示。"))
+                    .child(primary_btn("btn-help-ok", "知道了", false)
+                        .on_click(cx.listener(|this, _, _, cx| { this.show_help_overlay = false; cx.notify(); })))
+                    .into_any_element(),
+        )
+    }
+}
+
+impl Render for StudioApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 后台任务完成后需要 Window 才能同步滑块值/创建输入框的操作在这里执行
+        if let Some(ch) = self.pending_slider_sync.take() {
+            self.select_char(ch, window, cx);
+        }
+        self.flush_pending_photo_open(window, cx);
+
+        let top_bar = self.render_top_bar(cx);
+        let status_bar = self.render_status_bar();
+        let sidebar = self.render_sidebar(cx);
         let page: AnyElement = match self.step {
             NavStep::Name => self.render_name_page(window, cx),
             NavStep::Print => self.render_print_page(window, cx),
@@ -170,23 +195,9 @@ impl Render for StudioApp {
                     .child(div().flex_1().h_full().min_w(px(0.)).child(page)),
             );
 
-        // 覆盖层：帮助说明
         if self.show_help_overlay {
-            root = root.child(modal_backdrop(
-                div().flex().flex_col().gap_3()
-                    .child(page_title("打印和扫描小贴士"))
-                    .child(body_text("1. 打印时用 A4 纸，100% 缩放或「适应页面」都可以，但不要裁掉页面四角的黑色小方块。"))
-                    .child(body_text("2. 写字时把字的底部落在格子里靠下的横基线附近，字的大小会照你纸上写的样子保留。"))
-                    .child(body_text("3. 推荐 300 DPI 灰度或彩色模式扫描。不要用 1-bit 黑白二值模式，容易丢掉浅色细笔道。"))
-                    .child(body_text("4. 想多写几次挑最好看的一笔？直接导入多张，默认会把新写法留作「第 2 次」，在单字检查器里一键切换。"))
-                    .child(body_text("5. 临时只补一个字？在「收手迹」点「拍照补一个字」或直接拖入照片。别用红笔/橙笔写（红通道会把红色滤掉）；iPhone HEIC 照片先截图再粘贴。"))
-                    .child(muted_text("提示字默认用霞鹜文楷（SIL Open Font License 1.1），也可在「印字帖」换本机其他字体；都只画矢量轮廓不嵌字体，任何阅读器都能显示。"))
-                    .child(primary_btn("btn-help-ok", "知道了", false)
-                        .on_click(cx.listener(|this, _, _, cx| { this.show_help_overlay = false; cx.notify(); })))
-                    .into_any_element(),
-            ));
+            root = root.child(self.render_help_card(cx));
         }
-
         if let Some(el) = self.render_photo_sheet_overlay(window, cx) {
             root = root.child(el);
         }

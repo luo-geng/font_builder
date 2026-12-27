@@ -7,7 +7,7 @@ use write_fonts::{
     FontBuilder, OffsetMarker,
     tables::{
         cmap::Cmap,
-        glyf::{Glyph, GlyfLocaBuilder, SimpleGlyph},
+        glyf::{Bbox, Glyph, GlyfLocaBuilder, SimpleGlyph},
         head::Head,
         hhea::Hhea,
         hmtx::{Hmtx, LongMetric},
@@ -93,14 +93,87 @@ fn i16_checked(v: f64, what: &str) -> Result<i16, FontError> {
 
 pub(crate) fn u16_advance(v: u16) -> u16 { v.clamp(50, 32767) }
 
-/// 编译完整的 TrueType 字体字节流。
-/// `kerning` 为 (左字符, 右字符) -> X 方向微调值（负数收紧、正数拉开，单位 font units）；空 map 时不写 GPOS 表。
-/// 约定：Glyph ID 0 恒为 `.notdef`；U+0020 始终有字宽；cmap 同时含 format 4 与 12。
-pub fn compile_ttf(
-    metrics: &FontMetricsInput,
-    glyphs: Vec<GlyphInput>,
-    kerning: &std::collections::BTreeMap<(char, char), i16>,
-) -> Result<Vec<u8>, FontError> {
+/// 编译期累计的全局字形统计（喂给 head/hhea/maxp/OS2 的公共极值与均值来源）。
+struct GlyphStats {
+    bbox_union: Bbox,
+    max_points: usize,
+    max_contours: usize,
+    min_lsb: i32,
+    min_rsb: i32,
+    max_x_extent: i32,
+    max_adv: u16,
+    adv_sum_nonzero: u32,
+    adv_count_nonzero: u32,
+    max_top_y: i32,
+    min_bottom_y: i32,
+}
+
+impl GlyphStats {
+    fn from_notdef(nd: &SimpleGlyph, metrics: &FontMetricsInput) -> Self {
+        Self {
+            bbox_union: nd.bbox,
+            max_points: nd.contours.iter().map(|c| c.len()).sum::<usize>(),
+            max_contours: nd.contours.len(),
+            min_lsb: nd.bbox.x_min as i32,
+            min_rsb: 500 - nd.bbox.x_max as i32,
+            max_x_extent: nd.bbox.x_max as i32,
+            max_adv: 500,
+            adv_sum_nonzero: 500,
+            adv_count_nonzero: 1,
+            max_top_y: metrics.ascender as i32,
+            min_bottom_y: metrics.descender as i32,
+        }
+    }
+
+    /// 记录一个字形，返回它的 lsb（空字形 lsb 记 0）。字宽极值与均值统计对空字形同样计入。
+    fn record(&mut self, glyph: &Glyph, n_points: usize, n_contours: usize, adv: u16) -> Result<i16, FontError> {
+        let lsb = match glyph.bbox() {
+            Some(b) => {
+                i16_checked(b.y_max as f64, "y_max")?;
+                self.max_points = self.max_points.max(n_points);
+                self.max_contours = self.max_contours.max(n_contours);
+                self.bbox_union = self.bbox_union.union(b);
+                self.min_lsb = self.min_lsb.min(b.x_min as i32);
+                self.min_rsb = self.min_rsb.min(adv as i32 - b.x_max as i32);
+                self.max_x_extent = self.max_x_extent.max(b.x_max as i32);
+                self.max_top_y = self.max_top_y.max(b.y_max as i32);
+                self.min_bottom_y = self.min_bottom_y.min(b.y_min as i32);
+                b.x_min
+            }
+            None => 0,
+        };
+        self.max_adv = self.max_adv.max(adv);
+        if adv > 0 {
+            self.adv_sum_nonzero += adv as u32;
+            self.adv_count_nonzero += 1;
+        }
+        Ok(lsb)
+    }
+}
+
+/// 单个输入字形的二次曲线化与 glyf 字形构造，返回 (字形, 点数, 轮廓数)。
+fn build_glyph_outline(g: &GlyphInput, adv: u16) -> Result<(Glyph, usize, usize), FontError> {
+    let Some(bez) = &g.outline else { return Ok((Glyph::Empty, 0, 0)) };
+    if bez.elements().is_empty() { return Ok((Glyph::Empty, 0, 0)); }
+    let adjusted = apply_adjustment(bez, adv, g.scale, g.offset_x, g.offset_y);
+    let qbez = to_quadratic_bezpath(&adjusted, 0.5);
+    if qbez.elements().is_empty() { return Ok((Glyph::Empty, 0, 0)); }
+    let mut sg = SimpleGlyph::from_bezpath(&qbez).map_err(|e| FontError::Outline(format!("U+{:X}: {e:?}", g.ch as u32)))?;
+    sg.overlaps = true;
+    let n_points = sg.contours.iter().map(|c| c.len()).sum::<usize>();
+    let n_contours = sg.contours.len();
+    Ok((Glyph::Simple(sg), n_points, n_contours))
+}
+
+struct GlyfBuild {
+    builder: GlyfLocaBuilder,
+    metrics_h: Vec<LongMetric>,
+    char_to_gid: BTreeMap<char, u16>,
+    stats: GlyphStats,
+}
+
+/// 阶段一：准备排序后的码点（补齐两个空格）、写入 GID 0 `.notdef` 并逐字生成 glyf 轮廓与水平度量。
+fn build_glyf_stage(metrics: &FontMetricsInput, glyphs: Vec<GlyphInput>) -> Result<GlyfBuild, FontError> {
     let mut sorted = BTreeMap::<u32, GlyphInput>::new();
     for g in glyphs {
         sorted.insert(g.ch as u32, g);
@@ -115,7 +188,6 @@ pub fn compile_ttf(
     });
 
     let mut builder = GlyfLocaBuilder::new();
-
     // GID 0: .notdef
     let nd_bez = to_quadratic_bezpath(&dot_notdef_outline(), 0.5);
     let nd_simple = SimpleGlyph::from_bezpath(&nd_bez).map_err(|e| FontError::Outline(format!("{e:?}")))?;
@@ -124,103 +196,59 @@ pub fn compile_ttf(
     let mut metrics_h: Vec<LongMetric> = vec![LongMetric::new(500, nd_simple.bbox.x_min)];
     // char 升序即码点升序，直接兼作 Cmap 映射表、OS/2 首尾码点来源与 GPOS 的 GID 查找表
     let mut char_to_gid: BTreeMap<char, u16> = BTreeMap::new();
-
-    let mut max_points = nd_simple.contours.iter().map(|c| c.len()).sum::<usize>();
-    let mut max_contours = nd_simple.contours.len();
-    let mut bbox_union = nd_simple.bbox;
-    let mut min_lsb: i32 = nd_simple.bbox.x_min as i32;
-    let mut min_rsb: i32 = 500 - nd_simple.bbox.x_max as i32;
-    let mut max_x_extent: i32 = nd_simple.bbox.x_max as i32;
-    let mut max_adv = 500u16;
-    let mut adv_sum_nonzero = 500u32;
-    let mut adv_count_nonzero = 1u32;
-    let mut max_top_y = metrics.ascender as i32;
-    let mut min_bottom_y = metrics.descender as i32;
+    let mut stats = GlyphStats::from_notdef(&nd_simple, metrics);
 
     for (idx, (_, g)) in sorted.into_iter().enumerate() {
         let gid_val = (idx + 1) as u32;
         let adv = u16_advance(g.advance_width);
+        let (glyph, n_points, n_contours) = build_glyph_outline(&g, adv)?;
+        let lsb = stats.record(&glyph, n_points, n_contours, adv)?;
 
-        let (glyph, n_points, n_contours) = match &g.outline {
-            Some(bez) if !bez.elements().is_empty() => {
-                let adjusted = apply_adjustment(bez, adv, g.scale, g.offset_x, g.offset_y);
-                let qbez = to_quadratic_bezpath(&adjusted, 0.5);
-                if qbez.elements().is_empty() {
-                    (Glyph::Empty, 0, 0)
-                } else {
-                    let mut sg = SimpleGlyph::from_bezpath(&qbez).map_err(|e| FontError::Outline(format!("U+{:X}: {e:?}", g.ch as u32)))?;
-                    sg.overlaps = true;
-                    let n_points = sg.contours.iter().map(|c| c.len()).sum::<usize>();
-                    let n_contours = sg.contours.len();
-                    (Glyph::Simple(sg), n_points, n_contours)
-                }
-            }
-            _ => (Glyph::Empty, 0, 0),
-        };
-
-        let (lsb, adv_out) = match glyph.bbox() {
-            Some(b) => {
-                i16_checked(b.y_max as f64, "y_max")?;
-                max_points = max_points.max(n_points);
-                max_contours = max_contours.max(n_contours);
-                bbox_union = bbox_union.union(b);
-                min_lsb = min_lsb.min(b.x_min as i32);
-                min_rsb = min_rsb.min(adv as i32 - b.x_max as i32);
-                max_x_extent = max_x_extent.max(b.x_max as i32);
-                max_top_y = max_top_y.max(b.y_max as i32);
-                min_bottom_y = min_bottom_y.min(b.y_min as i32);
-                (b.x_min, adv)
-            }
-            None => (0, adv),
-        };
-
-        metrics_h.push(LongMetric::new(adv_out, lsb));
+        metrics_h.push(LongMetric::new(adv, lsb));
         builder.add_glyph(&glyph).map_err(|e| FontError::Build(format!("GID {gid_val}: {e:?}")))?;
         char_to_gid.insert(g.ch, gid_val as u16);
-
-        max_adv = max_adv.max(adv_out);
-        if adv_out > 0 {
-            adv_sum_nonzero += adv_out as u32;
-            adv_count_nonzero += 1;
-        }
     }
 
-    let num_glyphs = metrics_h.len();
-    let (glyf, loca, loca_format) = builder.build();
+    Ok(GlyfBuild { builder, metrics_h, char_to_gid, stats })
+}
 
-    // --- head ---
+fn build_head(metrics: &FontMetricsInput, stats: &GlyphStats, loca_format: LocaFormat) -> Head {
     let mut head = Head::default();
     head.units_per_em = metrics.units_per_em;
     head.font_revision = Fixed::from_f64(1.0);
     head.lowest_rec_ppem = 8;
-    head.x_min = bbox_union.x_min;
-    head.y_min = bbox_union.y_min;
-    head.x_max = bbox_union.x_max;
-    head.y_max = bbox_union.y_max;
+    head.x_min = stats.bbox_union.x_min;
+    head.y_min = stats.bbox_union.y_min;
+    head.x_max = stats.bbox_union.x_max;
+    head.y_max = stats.bbox_union.y_max;
     head.index_to_loc_format = match loca_format {
         LocaFormat::Short => 0,
         LocaFormat::Long => 1,
     };
+    head
+}
 
-    // --- hhea ---
-    let hhea = Hhea {
+fn build_hhea(metrics: &FontMetricsInput, stats: &GlyphStats, num_glyphs: usize) -> Hhea {
+    Hhea {
         ascender: FWord::new(metrics.ascender),
         descender: FWord::new(metrics.descender),
         line_gap: FWord::new(40),
-        advance_width_max: UfWord::new(max_adv),
-        min_left_side_bearing: FWord::new(min_lsb.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
-        min_right_side_bearing: FWord::new(min_rsb.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
-        x_max_extent: FWord::new(max_x_extent.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+        advance_width_max: UfWord::new(stats.max_adv),
+        min_left_side_bearing: FWord::new(stats.min_lsb.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+        min_right_side_bearing: FWord::new(stats.min_rsb.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+        x_max_extent: FWord::new(stats.max_x_extent.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
         caret_slope_rise: 1,
         caret_slope_run: 0,
         caret_offset: 0,
         number_of_h_metrics: num_glyphs as u16,
-    };
+    }
+}
 
-    // --- maxp (1.0 版本需填写所有点/轮廓上限字段，供 macOS Font Book 预分配校验) ---
+fn build_maxp(stats: &GlyphStats, num_glyphs: usize) -> Maxp {
+    // maxp 1.0 需填写所有点/轮廓上限字段，供 macOS Font Book 预分配校验
     let mut maxp = Maxp::new(num_glyphs as u16);
-    maxp.max_points = Some(max_points.min(u16::MAX as usize) as u16);
-    maxp.max_contours = Some(max_contours.min(u16::MAX as usize) as u16);
+    maxp.max_points = Some(stats.max_points.min(u16::MAX as usize) as u16);
+    maxp.max_contours = Some(stats.max_contours.min(u16::MAX as usize) as u16);
     maxp.max_composite_points = Some(0);
     maxp.max_composite_contours = Some(0);
     maxp.max_zones = Some(2);
@@ -232,10 +260,12 @@ pub fn compile_ttf(
     maxp.max_size_of_instructions = Some(0);
     maxp.max_component_elements = Some(0);
     maxp.max_component_depth = Some(0);
+    maxp
+}
 
-    // --- OS/2 ---
+fn build_os2(metrics: &FontMetricsInput, stats: &GlyphStats, char_to_gid: &BTreeMap<char, u16>) -> Os2 {
     let mut os2 = Os2::default();
-    os2.x_avg_char_width = (adv_sum_nonzero / adv_count_nonzero) as i16;
+    os2.x_avg_char_width = (stats.adv_sum_nonzero / stats.adv_count_nonzero) as i16;
     os2.us_weight_class = 400;
     os2.us_width_class = 5;
     os2.fs_type = 0; // Installable Embedding：用户可自由安装与嵌入
@@ -244,15 +274,13 @@ pub fn compile_ttf(
     os2.panose_10 = [2, 0, 5, 3, 0, 0, 0, 0, 0, 0];
     os2.ach_vend_id = Tag::new(b"HWFT");
     os2.fs_selection = SelectionFlags::REGULAR;
-    let first_cp = char_to_gid.keys().next().map(|&c| (c as u32).min(0xFFFF) as u16).unwrap_or(32);
-    let last_cp = char_to_gid.keys().next_back().map(|&c| (c as u32).min(0xFFFF) as u16).unwrap_or(32);
-    os2.us_first_char_index = first_cp;
-    os2.us_last_char_index = last_cp;
+    os2.us_first_char_index = char_to_gid.keys().next().map(|&c| (c as u32).min(0xFFFF) as u16).unwrap_or(32);
+    os2.us_last_char_index = char_to_gid.keys().next_back().map(|&c| (c as u32).min(0xFFFF) as u16).unwrap_or(32);
     os2.s_typo_ascender = metrics.ascender;
     os2.s_typo_descender = metrics.descender;
     os2.s_typo_line_gap = 40;
-    os2.us_win_ascent = (max_top_y.max(metrics.ascender as i32) as u32).min(u16::MAX as u32) as u16;
-    os2.us_win_descent = (-min_bottom_y.min(metrics.descender as i32) as u32).min(u16::MAX as u32) as u16;
+    os2.us_win_ascent = (stats.max_top_y.max(metrics.ascender as i32) as u32).min(u16::MAX as u32) as u16;
+    os2.us_win_descent = (-stats.min_bottom_y.min(metrics.descender as i32) as u32).min(u16::MAX as u32) as u16;
     os2.ul_code_page_range_1 = Some(0x0004_0001); // bit0 Latin1 + bit18 CP936 (GB2312 简体中文)
     os2.ul_code_page_range_2 = Some(0);
     os2.sx_height = Some(480);
@@ -260,11 +288,10 @@ pub fn compile_ttf(
     os2.us_default_char = Some(0);
     os2.us_break_char = Some(32);
     os2.us_max_context = Some(1);
+    os2
+}
 
-    // --- name ---
-    let name = Name::new(build_name_records(metrics));
-
-    // --- post ---
+fn build_post() -> Post {
     let mut post = Post::default();
     post.version = Version16Dot16::VERSION_3_0; // format 3：无 glyph name 表，现代 TTF 标准做法
     post.italic_angle = Fixed::from_f64(0.0);
@@ -273,9 +300,49 @@ pub fn compile_ttf(
     post.num_glyphs = None;
     post.glyph_name_index = None;
     post.string_data = None;
+    post
+}
 
-    let cmap = Cmap::from_mappings(char_to_gid.iter().map(|(&c, &g)| (c, GlyphId::new(g as u32)))).map_err(|e| FontError::Cmap(format!("{e:?}")))?;
-    let hmtx = Hmtx::new(metrics_h, Vec::new());
+fn build_cmap(char_to_gid: &BTreeMap<char, u16>) -> Result<Cmap, FontError> {
+    Cmap::from_mappings(char_to_gid.iter().map(|(&c, &g)| (c, GlyphId::new(g as u32))))
+        .map_err(|e| FontError::Cmap(format!("{e:?}")))
+}
+
+/// 把字符 Kerning 对映射为 GID 对并挂载 GPOS 表（不在字库里的字符对自动跳过，绝不改动 hmtx 字宽）。
+fn add_gpos_table(fb: &mut write_fonts::FontBuilder<'_>, char_to_gid: &BTreeMap<char, u16>, kerning: &BTreeMap<(char, char), i16>) -> Result<(), FontError> {
+    if kerning.is_empty() { return Ok(()); }
+    let mut gid_pairs: BTreeMap<(u16, u16), i16> = BTreeMap::new();
+    for (&(l, r), &k) in kerning {
+        if let (Some(&lg), Some(&rg)) = (char_to_gid.get(&l), char_to_gid.get(&r)) {
+            gid_pairs.insert((lg, rg), k);
+        }
+    }
+    if let Some(gpos) = build_gpos(&gid_pairs) {
+        fb.add_table(&gpos).map_err(|e| FontError::Build(format!("GPOS: {e:?}")))?;
+    }
+    Ok(())
+}
+
+/// 编译完整的 TrueType 字体字节流。
+/// `kerning` 为 (左字符, 右字符) -> X 方向微调值（负数收紧、正数拉开，单位 font units）；空 map 时不写 GPOS 表。
+/// 约定：Glyph ID 0 恒为 `.notdef`；U+0020 始终有字宽；cmap 同时含 format 4 与 12。
+pub fn compile_ttf(
+    metrics: &FontMetricsInput,
+    glyphs: Vec<GlyphInput>,
+    kerning: &std::collections::BTreeMap<(char, char), i16>,
+) -> Result<Vec<u8>, FontError> {
+    let built = build_glyf_stage(metrics, glyphs)?;
+    let num_glyphs = built.metrics_h.len();
+    let (glyf, loca, loca_format) = built.builder.build();
+
+    let head = build_head(metrics, &built.stats, loca_format);
+    let hhea = build_hhea(metrics, &built.stats, num_glyphs);
+    let maxp = build_maxp(&built.stats, num_glyphs);
+    let os2 = build_os2(metrics, &built.stats, &built.char_to_gid);
+    let name = Name::new(build_name_records(metrics));
+    let post = build_post();
+    let cmap = build_cmap(&built.char_to_gid)?;
+    let hmtx = Hmtx::new(built.metrics_h, Vec::new());
 
     let mut fb = FontBuilder::new();
     fb.add_table(&head).map_err(|e| FontError::Build(format!("head: {e:?}")))?
@@ -289,19 +356,7 @@ pub fn compile_ttf(
         .add_table(&name).map_err(|e| FontError::Build(format!("name: {e:?}")))?
         .add_table(&post).map_err(|e| FontError::Build(format!("post: {e:?}")))?;
 
-    // GPOS 字偶距表：把字符对映射到实际分配的 GID（不在字库里的字符对自动跳过），绝不改动 hmtx 字宽
-    if !kerning.is_empty() {
-        let mut gid_pairs: std::collections::BTreeMap<(u16, u16), i16> = std::collections::BTreeMap::new();
-        for (&(l, r), &k) in kerning {
-            if let (Some(&lg), Some(&rg)) = (char_to_gid.get(&l), char_to_gid.get(&r)) {
-                gid_pairs.insert((lg, rg), k);
-            }
-        }
-        if let Some(gpos) = build_gpos(&gid_pairs) {
-            fb.add_table(&gpos).map_err(|e| FontError::Build(format!("GPOS: {e:?}")))?;
-        }
-    }
-
+    add_gpos_table(&mut fb, &built.char_to_gid, kerning)?;
     Ok(fb.build())
 }
 

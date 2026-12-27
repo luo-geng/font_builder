@@ -49,101 +49,144 @@ fn extract_path_ds(svg: &str) -> Result<(String, f64), SvgParseError> {
     Ok((out, baseline))
 }
 
+/// 上一段曲线的控制点类型：三次曲线（S 指令反射它）与二次曲线（T 指令反射它）互斥，
+/// 用单个枚举字段代替两个永远互斥的 Option，从类型上消除「同时存在两个上段控制点」的非法状态。
+#[derive(Clone, Copy)]
+enum PrevCtrl {
+    Cubic(Point),
+    Quad(Point),
+}
+
+/// 在 SVG 用户坐标（Y 向下）跟踪当前点、子路径起点与上段控制点，并同步把段写入 Y 向上的 `BezPath`。
+struct SvgCursor {
+    bez: BezPath,
+    cur: Point,
+    start: Point,
+    baseline: f64,
+    prev: Option<PrevCtrl>,
+}
+
+impl SvgCursor {
+    fn new(baseline: f64) -> Self {
+        Self { bez: BezPath::new(), cur: Point::new(0.0, 0.0), start: Point::new(0.0, 0.0), baseline, prev: None }
+    }
+
+    fn to_em(&self, p: Point) -> Point {
+        Point::new(p.x, self.baseline - p.y)
+    }
+
+    fn rel(&self, x: f64, y: f64, abs: bool) -> Point {
+        if abs { Point::new(x, y) } else { Point::new(self.cur.x + x, self.cur.y + y) }
+    }
+
+    /// 普通折线/直线路径指令后：更新当前点并清空上段控制点。
+    fn advance_to(&mut self, p: Point) {
+        self.cur = p;
+        self.prev = None;
+    }
+
+    fn move_to(&mut self, p: Point) {
+        self.bez.move_to(self.to_em(p));
+        self.start = p;
+        self.advance_to(p);
+    }
+
+    fn line_to(&mut self, p: Point) {
+        self.bez.line_to(self.to_em(p));
+        self.advance_to(p);
+    }
+
+    fn curve_to(&mut self, c1: Point, c2: Point, p: Point) {
+        self.bez.curve_to(self.to_em(c1), self.to_em(c2), self.to_em(p));
+        self.cur = p;
+        self.prev = Some(PrevCtrl::Cubic(c2));
+    }
+
+    /// 二次曲线精确升为三次：c1 = p0 + 2/3(qc - p0), c2 = p3 + 2/3(qc - p3)。
+    fn quad_to(&mut self, qc: Point, p_end: Point) {
+        let p0 = self.to_em(self.cur);
+        let qc_f = self.to_em(qc);
+        let p3 = self.to_em(p_end);
+        self.bez.curve_to(p0.lerp(qc_f, 2.0 / 3.0), p3.lerp(qc_f, 2.0 / 3.0), p3);
+        self.cur = p_end;
+        self.prev = Some(PrevCtrl::Quad(qc));
+    }
+
+    fn reflect_last(&self, is_cubic: bool) -> Point {
+        let ctrl = match (self.prev, is_cubic) {
+            (Some(PrevCtrl::Cubic(c)), true) => Some(c),
+            (Some(PrevCtrl::Quad(q)), false) => Some(q),
+            _ => None,
+        };
+        match ctrl {
+            Some(pc) => Point::new(2.0 * self.cur.x - pc.x, 2.0 * self.cur.y - pc.y),
+            None => self.cur,
+        }
+    }
+
+    fn close(&mut self) {
+        self.bez.close_path();
+        self.cur = self.start;
+        self.prev = None;
+    }
+}
+
 /// 把标准 SVG（Y 向下）解析为 TrueType 方向的 BezPath（Y 向上，基线 y=0，单位 = font units）。
 /// 支持绝对/相对 M/L/H/V/C/S/Q/T/Z；二次曲线精确升为三次；仅把罕见的圆弧 A 退化为终点直线。
 pub fn svg_to_bez(svg: &str) -> Result<BezPath, SvgParseError> {
     let (d, baseline) = extract_path_ds(svg)?;
-    let inv = |x: f64, y_svg: f64| Point::new(x, baseline - y_svg);
-
-    let mut bez = BezPath::new();
-    let mut cur = (0.0f64, 0.0f64);
-    let mut start = (0.0f64, 0.0f64);
-    let mut prev_cubic_ctrl: Option<(f64, f64)> = None;
-    let mut prev_quad_ctrl: Option<(f64, f64)> = None;
+    let mut s = SvgCursor::new(baseline);
 
     for seg in PathParser::from(d.as_str()) {
         let seg = seg.map_err(|e| SvgParseError::Parse(e.to_string()))?;
         match seg {
             PathSegment::MoveTo { x, y, abs } => {
-                let p = rel_pt((cur.0, cur.1), x, y, abs);
-                bez.move_to(inv(p.0, p.1));
-                cur = p; start = p;
-                prev_cubic_ctrl = None; prev_quad_ctrl = None;
+                let p = s.rel(x, y, abs);
+                s.move_to(p);
             }
             PathSegment::LineTo { x, y, abs } => {
-                let p = rel_pt((cur.0, cur.1), x, y, abs);
-                bez.line_to(inv(p.0, p.1));
-                cur = p;
-                prev_cubic_ctrl = None; prev_quad_ctrl = None;
+                let p = s.rel(x, y, abs);
+                s.line_to(p);
             }
             PathSegment::HorizontalLineTo { x, abs } => {
-                let p = if abs { (x, cur.1) } else { (cur.0 + x, cur.1) };
-                bez.line_to(inv(p.0, p.1));
-                cur = p;
-                prev_cubic_ctrl = None; prev_quad_ctrl = None;
+                let p = if abs { Point::new(x, s.cur.y) } else { Point::new(s.cur.x + x, s.cur.y) };
+                s.line_to(p);
             }
             PathSegment::VerticalLineTo { y, abs } => {
-                let p = if abs { (cur.0, y) } else { (cur.0, cur.1 + y) };
-                bez.line_to(inv(p.0, p.1));
-                cur = p;
-                prev_cubic_ctrl = None; prev_quad_ctrl = None;
+                let p = if abs { Point::new(s.cur.x, y) } else { Point::new(s.cur.x, s.cur.y + y) };
+                s.line_to(p);
             }
             PathSegment::CurveTo { x1, y1, x2, y2, x, y, abs } => {
-                let c1 = rel_pt((cur.0, cur.1), x1, y1, abs);
-                let c2 = rel_pt((cur.0, cur.1), x2, y2, abs);
-                let p = rel_pt((cur.0, cur.1), x, y, abs);
-                bez.curve_to(inv(c1.0, c1.1), inv(c2.0, c2.1), inv(p.0, p.1));
-                cur = p;
-                prev_cubic_ctrl = Some(c2); prev_quad_ctrl = None;
+                let c1 = s.rel(x1, y1, abs);
+                let c2 = s.rel(x2, y2, abs);
+                let p = s.rel(x, y, abs);
+                s.curve_to(c1, c2, p);
             }
             PathSegment::SmoothCurveTo { x2, y2, x, y, abs } => {
-                let c1 = prev_cubic_ctrl
-                    .map(|pc| (2.0 * cur.0 - pc.0, 2.0 * cur.1 - pc.1))
-                    .unwrap_or(cur);
-                let c2 = rel_pt((cur.0, cur.1), x2, y2, abs);
-                let p = rel_pt((cur.0, cur.1), x, y, abs);
-                bez.curve_to(inv(c1.0, c1.1), inv(c2.0, c2.1), inv(p.0, p.1));
-                cur = p;
-                prev_cubic_ctrl = Some(c2); prev_quad_ctrl = None;
+                let c1 = s.reflect_last(true);
+                let c2 = s.rel(x2, y2, abs);
+                let p = s.rel(x, y, abs);
+                s.curve_to(c1, c2, p);
             }
             PathSegment::Quadratic { x1, y1, x, y, abs } => {
-                let qc = rel_pt((cur.0, cur.1), x1, y1, abs);
-                let p3_svg = rel_pt((cur.0, cur.1), x, y, abs);
-                let p0 = inv(cur.0, cur.1);
-                let qc_f = inv(qc.0, qc.1);
-                let p3 = inv(p3_svg.0, p3_svg.1);
-                bez.curve_to(p0.lerp(qc_f, 2.0 / 3.0), p3.lerp(qc_f, 2.0 / 3.0), p3);
-                cur = p3_svg;
-                prev_quad_ctrl = Some(qc); prev_cubic_ctrl = None;
+                let qc = s.rel(x1, y1, abs);
+                let p = s.rel(x, y, abs);
+                s.quad_to(qc, p);
             }
             PathSegment::SmoothQuadratic { x, y, abs } => {
-                let qc = prev_quad_ctrl
-                    .map(|q| (2.0 * cur.0 - q.0, 2.0 * cur.1 - q.1))
-                    .unwrap_or(cur);
-                let p3_svg = rel_pt((cur.0, cur.1), x, y, abs);
-                let p0 = inv(cur.0, cur.1);
-                let qc_f = inv(qc.0, qc.1);
-                let p3 = inv(p3_svg.0, p3_svg.1);
-                bez.curve_to(p0.lerp(qc_f, 2.0 / 3.0), p3.lerp(qc_f, 2.0 / 3.0), p3);
-                cur = p3_svg;
-                prev_quad_ctrl = Some(qc); prev_cubic_ctrl = None;
+                let qc = s.reflect_last(false);
+                let p = s.rel(x, y, abs);
+                s.quad_to(qc, p);
             }
             PathSegment::EllipticalArc { x, y, abs, .. } => {
-                let p = rel_pt((cur.0, cur.1), x, y, abs);
-                bez.line_to(inv(p.0, p.1));
-                cur = p;
-                prev_cubic_ctrl = None; prev_quad_ctrl = None;
+                let p = s.rel(x, y, abs);
+                s.line_to(p);
             }
             PathSegment::ClosePath { .. } => {
-                bez.close_path();
-                cur = start;
-                prev_cubic_ctrl = None; prev_quad_ctrl = None;
+                s.close();
             }
         }
     }
-    Ok(bez)
+    Ok(s.bez)
 }
 
-fn rel_pt(cur: (f64, f64), x: f64, y: f64, abs: bool) -> (f64, f64) {
-    if abs { (x, y) } else { (cur.0 + x, cur.1 + y) }
-}

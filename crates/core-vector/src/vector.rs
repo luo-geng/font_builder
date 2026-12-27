@@ -134,20 +134,12 @@ pub fn vectorize_photo_mask(ink_mask: &GrayImage) -> Result<VectorizedGlyph, Vec
     Ok(VectorizedGlyph { bez_path: bez, svg, advance_width: 1000, non_empty: true })
 }
 
-/// 单字拍照导入的第二步：根据【用户在界面上明确输入的字符】把中性基准轮廓摆放到合适字身位置，
-/// 返回 `(落位后的基准轮廓 placed_bez, 默认 advance_width)`。
-/// 只用字符的 Unicode 类别设定初始字高与基线（零 OCR，不识别照片内容），且作为基准轮廓落位后，
-/// 后续滑块的 scale 默认从 1.0 起步（不触及 entry.scale 的 0.2..3.0 钳制），调大小就是真实百分比。
-pub fn photo_initial_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
-    let bb = neutral_bez.bounding_box();
-    let (w, h) = (bb.width(), bb.height());
-    if w <= 0.0 || h <= 0.0 {
-        return (neutral_bez.clone(), default_advance_fallback(ch));
-    }
+/// 按用户明确输入字符的 Unicode 类别给出初始目标字高 `target_h` 与底边高度 `y_bottom`（纯规则表，零 OCR）。
+fn photo_target_height_bottom(ch: char) -> (f64, f64) {
     // 仅用于「是否按汉字 760 字高落位」的标点排除；全角字宽仍由 is_cjk_or_fullwidth 决定
     let is_zh_punct_for_height = matches!(ch as u32, 0x3000..=0x303F | 0xFF01..=0xFF65) || matches!(ch, '\u{2014}' | '\u{2026}' | '\u{2018}'..='\u{201D}' | '\u{00B7}');
     let cjk_ideograph_like = is_cjk_or_fullwidth(ch) && !is_zh_punct_for_height;
-    let (target_h, y_bottom): (f64, f64) = if cjk_ideograph_like {
+    if cjk_ideograph_like {
         (760.0, 0.0)
     } else if matches!(ch, '，' | ',' | '、') {
         (95.0, -70.0)
@@ -172,7 +164,20 @@ pub fn photo_initial_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
         }
     } else {
         (560.0, 0.0)
-    };
+    }
+}
+
+/// 单字拍照导入的第二步：根据【用户在界面上明确输入的字符】把中性基准轮廓摆放到合适字身位置，
+/// 返回 `(落位后的基准轮廓 placed_bez, 默认 advance_width)`。
+/// 只用字符的 Unicode 类别设定初始字高与基线（零 OCR，不识别照片内容），且作为基准轮廓落位后，
+/// 后续滑块的 scale 默认从 1.0 起步（不触及 entry.scale 的 0.2..3.0 钳制），调大小就是真实百分比。
+pub fn photo_initial_layout(ch: char, neutral_bez: &BezPath) -> (BezPath, u16) {
+    let bb = neutral_bez.bounding_box();
+    let (w, h) = (bb.width(), bb.height());
+    if w <= 0.0 || h <= 0.0 {
+        return (neutral_bez.clone(), default_advance_fallback(ch));
+    }
+    let (target_h, y_bottom) = photo_target_height_bottom(ch);
 
     // 中文省略号是一排横列小点，必须按目标宽度缩放（不能按小点高度放大成巨型墨团），放在基线上方约 110~190 位置
     if ch == '\u{2026}' {

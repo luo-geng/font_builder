@@ -19,7 +19,7 @@ use kurbo::{BezPath, Shape};
 
 use crate::logic::Step;
 use crate::render_img::{
-    paper_guide_canvas, render_hand_glyph_paper, render_photo_comparison, rgba_to_render_image,
+    paper_guide_canvas, render_ink_overlay, render_photo_comparison, rgba_to_render_image,
 };
 use crate::studio::StudioApp;
 use crate::theme::{CINNABAR, INK, MUTED, RULE, SHEET};
@@ -54,6 +54,45 @@ pub struct PhotoSheet {
     pub compare_cache: Option<(String, Arc<RenderImage>)>,
     pub error: Option<String>,
     pub _subs: Vec<Subscription>,
+}
+
+/// 后台线程执行的单字入库落盘序列：合并新候选 -> 更新字宽 -> 选中新候选。
+/// 与原有逐步调用保持完全相同的落盘内容与顺序，返回新候选的序号（第 N 次）。
+fn persist_photo_glyph(project: &core_model::Project, ch: char, svg: &str, sha: &str, adv: u16) -> Result<usize, String> {
+    let page_id = format!("IMG-{:04X}", ch as u32);
+    project.merge_glyphs(
+        vec![ImportItem {
+            ch,
+            svg: svg.to_string(),
+            source_pdf_sha256: sha.to_string(),
+            page_id: page_id.clone(),
+            preset_id: "photo_sheet".into(),
+            default_advance: adv,
+        }],
+        ConflictPolicy::KeepAsCandidate,
+    )?;
+    project.update_adjustment(ch, Some(adv), None, None, None)?;
+    let glyphs = project.load_glyphs()?;
+    let entry = glyphs.get(&codepoint_key(ch)).ok_or("入库后未找到该字符条目")?;
+    let cand = entry.candidates.iter()
+        .find(|c| c.source_pdf_sha256 == sha && c.page_id == page_id)
+        .ok_or("未找到刚入库的候选")?;
+    // 用户拍板：显示新写法，同时保留旧候选可随时切回
+    project.set_active_candidate(ch, &cand.id)?;
+    Ok(entry.candidates.iter().position(|c| c.id == cand.id).map(|i| i + 1).unwrap_or(1))
+}
+
+fn cached_or_make(
+    slot: &mut Option<(String, Arc<RenderImage>)>,
+    key: &str,
+    make: impl FnOnce() -> Arc<RenderImage>,
+) -> Arc<RenderImage> {
+    if let Some((k, arc)) = slot.as_ref() {
+        if k == key { return arc.clone(); }
+    }
+    let arc = make();
+    *slot = Some((key.to_string(), arc.clone()));
+    arc
 }
 
 impl StudioApp {
@@ -292,33 +331,9 @@ impl StudioApp {
             let target = self.target_chars.len();
             if target > 0 { done as f32 / target as f32 } else { 0.0 }
         };
-        let page_id = format!("IMG-{:04X}", ch as u32);
-
         self.spawn_bg(
             &format!("正在把「{ch}」收进字库……"),
-            move || -> Result<(char, usize), String> {
-                project.merge_glyphs(
-                    vec![ImportItem {
-                        ch,
-                        svg,
-                        source_pdf_sha256: sha.clone(),
-                        page_id: page_id.clone(),
-                        preset_id: "photo_sheet".into(),
-                        default_advance: adv,
-                    }],
-                    ConflictPolicy::KeepAsCandidate,
-                )?;
-                project.update_adjustment(ch, Some(adv), None, None, None)?;
-                let glyphs = project.load_glyphs()?;
-                let entry = glyphs.get(&codepoint_key(ch)).ok_or("入库后未找到该字符条目")?;
-                let cand = entry.candidates.iter()
-                    .find(|c| c.source_pdf_sha256 == sha && c.page_id == page_id)
-                    .ok_or("未找到刚入库的候选")?;
-                // 用户拍板：显示新写法，同时保留旧候选可随时切回
-                project.set_active_candidate(ch, &cand.id)?;
-                let ord = entry.candidates.iter().position(|c| c.id == cand.id).map(|i| i + 1).unwrap_or(1);
-                Ok((ch, ord))
-            },
+            move || persist_photo_glyph(&project, ch, &svg, &sha, adv).map(|ord| (ch, ord)),
             move |this, res: Result<(char, usize), String>, cx| match res {
                 Ok((ch, ord)) => {
                     this.photo_sheet = None;
@@ -349,100 +364,105 @@ impl StudioApp {
         );
     }
 
-    pub(crate) fn render_photo_sheet_overlay(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.photo_sheet.is_none() { return None; }
+}
 
-        let (final_bez, adv, ox, oy, sc, cur_ch) = self.current_final_bez(cx);
-        let (
-            source_sha256, paper_bg, thumb, char_input,
-            s_scale, s_offx, s_offy, s_adv, error, preview_cache, compare_cache, source_name,
-        ) = {
-            let sheet = self.photo_sheet.as_ref()?;
-            (
-                sheet.source_sha256.clone(), sheet.paper_bg.clone(), sheet.photo_thumb.clone(),
-                sheet.char_input.clone(), sheet.s_scale.clone(), sheet.s_offx.clone(), sheet.s_offy.clone(), sheet.s_adv.clone(),
-                sheet.error.clone(), sheet.preview_cache.clone(), sheet.compare_cache.clone(), sheet.source_name.clone(),
-            )
-        };
+fn render_photo_left_col(
+    char_input: &Entity<InputState>,
+    thumb: Arc<RenderImage>,
+    busy: bool,
+    cx: &mut Context<StudioApp>,
+) -> Div {
+    div().w(px(292.)).flex_none().flex().flex_col().gap_2()
+        .child(section_title("写的是什么字"))
+        .child(Input::new(char_input).id("input-photo-char"))
+        .child(muted_text("只填 1 个字符（如「猫」或「A」）。软件不自动认字，也不会联网。"))
+        .child(div().pt_2().child(muted_text("原照片对照（小图）")))
+        .child(div().h(px(156.)).bg(rgb(0xF4F6F3)).border_1().border_color(rgb(RULE)).rounded_md()
+            .flex().items_center().justify_center()
+            .child(img(thumb).max_h(px(150.)).max_w(px(270.))))
+        .child(div().flex().gap_2().pt_1()
+            .child(outline_btn("btn-photo-pick-file", "选择照片", busy)
+                .on_click(cx.listener(|this, _, _, cx| this.pick_photo_for_sheet(None, cx))))
+            .child(outline_btn("btn-photo-paste", "粘贴截图或照片", busy)
+                .on_click(cx.listener(|this, _, _, cx| this.paste_photo_into_sheet(cx)))))
+}
 
-        let bb = final_bez.bounding_box();
-        let preview_key = format!(
-            "{cur_ch}|{adv}|{ox}|{oy}|{sc:.4}|{:.2}|{:.2}|{}|{}",
-            bb.width(), bb.height(), final_bez.elements().len(), &source_sha256[..8.min(source_sha256.len())]
+fn render_photo_right_col(
+    sheet: &PhotoSheet,
+    stroke_arc: Arc<RenderImage>,
+    reveal_id: String,
+    sliders: (u16, i16, i16, f32),
+    cx: &mut Context<StudioApp>,
+) -> Div {
+    let (adv, ox, oy, sc) = sliders;
+    let compact_slider = |label: &str, val: String, st: &Entity<SliderState>| {
+        div().flex_1().min_w(px(0.)).flex().flex_col().gap_1()
+            .child(div().flex().justify_between().pr_1()
+                .child(div().text_size(px(12.)).text_color(rgb(INK)).child(label.to_string()))
+                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(val)))
+            .child(Slider::new(st).w_full())
+    };
+
+    // 落墨显影：纸面与参考线静止，只有笔迹墨层 280ms 从纸白里显出来（位置从第 0 帧就在基线上）
+    let ink_layer = div().w(px(280.)).h(px(280.)).child(img(stroke_arc).w(px(280.)).h(px(280.)))
+        .with_animation(
+            SharedString::from(reveal_id),
+            Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()),
+            |el: Div, d: f32| el.opacity(0.08 + 0.92 * d),
         );
-        let stroke_arc = match &preview_cache {
-            Some((k, arc)) if *k == preview_key => arc.clone(),
-            _ => {
-                // scale=1,ox=0,oy=0 时 apply_adjustment 是恒等变换，原样画 final_bez
-                let arc = rgba_to_render_image(render_hand_glyph_paper(&final_bez, adv, 1.0, 0, 0, 280, false, true));
-                if let Some(s) = self.photo_sheet.as_mut() { s.preview_cache = Some((preview_key.clone(), arc.clone())); }
-                arc
-            }
-        };
-        let compare_arc = match &compare_cache {
-            Some((k, arc)) if *k == preview_key => arc.clone(),
-            _ => {
-                let arc = rgba_to_render_image(render_photo_comparison(&final_bez, adv));
-                if let Some(s) = self.photo_sheet.as_mut() { s.compare_cache = Some((preview_key.clone(), arc.clone())); }
-                arc
-            }
-        };
 
+    div().flex_1().min_w(px(0.)).flex().flex_col().gap_2()
+        .child(section_title("收进字体后的样子"))
+        .child(
+            div().flex().justify_center()
+                .child(
+                    div().w(px(280.)).h(px(280.)).border_1().border_color(rgb(RULE)).rounded_sm()
+                        .child(div().relative().w(px(280.)).h(px(280.))
+                            .child(div().absolute().top(px(0.)).left(px(0.)).child(img(sheet.paper_bg.clone()).w(px(280.)).h(px(280.))))
+                            .child(div().absolute().top(px(0.)).left(px(0.)).child(ink_layer))),
+                ),
+        )
+        .child(div().flex().gap_3().child(compact_slider("大小", format!("{:.0}%", sc * 100.0), &sheet.s_scale))
+            .child(compact_slider("高低", format!("{oy}"), &sheet.s_offy)))
+        .child(div().flex().gap_3().child(compact_slider("左右位置", format!("{ox}"), &sheet.s_offx))
+            .child(compact_slider("字间距", format!("{adv}"), &sheet.s_adv)))
+        .child(div().flex().items_center().justify_between()
+            .child(muted_text("对着浅青基线对齐；换字会自动摆推荐大小。"))
+            .child(outline_btn("btn-photo-reset-adjust", "恢复推荐位置", false)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.apply_photo_defaults_for_current_char(window, cx);
+                    cx.notify();
+                }))))
+}
+
+impl StudioApp {
+    pub(crate) fn render_photo_sheet_overlay(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.photo_sheet.as_ref()?;
+        let (final_bez, adv, ox, oy, sc, cur_ch) = self.current_final_bez(cx);
+        let bb = final_bez.bounding_box();
         let busy = self.busy;
-        let reveal_id = format!("photo-ink-reveal-{}", &source_sha256[..8.min(source_sha256.len())]);
 
-        let compact_slider = |label: &str, val: String, st: &Entity<SliderState>| {
-            div().flex_1().min_w(px(0.)).flex().flex_col().gap_1()
-                .child(div().flex().justify_between().pr_1()
-                    .child(div().text_size(px(12.)).text_color(rgb(INK)).child(label.to_string()))
-                    .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(val)))
-                .child(Slider::new(st).w_full())
+        let (char_input, thumb, source_name, error, stroke_arc, compare_arc, reveal_id) = {
+            let sheet = self.photo_sheet.as_mut()?;
+            let sha8 = sheet.source_sha256[..8.min(sheet.source_sha256.len())].to_string();
+            let preview_key = format!(
+                "{cur_ch}|{adv}|{ox}|{oy}|{sc:.4}|{:.2}|{:.2}|{}|{}",
+                bb.width(), bb.height(), final_bez.elements().len(), sha8
+            );
+            let stroke_arc = cached_or_make(&mut sheet.preview_cache, &preview_key, || {
+                rgba_to_render_image(render_ink_overlay(&final_bez, adv, 1.0, 0, 0, 280))
+            });
+            let compare_arc = cached_or_make(&mut sheet.compare_cache, &preview_key, || {
+                rgba_to_render_image(render_photo_comparison(&final_bez, adv))
+            });
+            (
+                sheet.char_input.clone(), sheet.photo_thumb.clone(), sheet.source_name.clone(), sheet.error.clone(),
+                stroke_arc, compare_arc, format!("photo-ink-reveal-{sha8}"),
+            )
         };
 
-        let left_col = div().w(px(292.)).flex_none().flex().flex_col().gap_2()
-            .child(section_title("写的是什么字"))
-            .child(Input::new(&char_input).id("input-photo-char"))
-            .child(muted_text("只填 1 个字符（如「猫」或「A」）。软件不自动认字，也不会联网。"))
-            .child(div().pt_2().child(muted_text("原照片对照（小图）")))
-            .child(div().h(px(156.)).bg(rgb(0xF4F6F3)).border_1().border_color(rgb(RULE)).rounded_md()
-                .flex().items_center().justify_center()
-                .child(img(thumb).max_h(px(150.)).max_w(px(270.))))
-            .child(div().flex().gap_2().pt_1()
-                .child(outline_btn("btn-photo-pick-file", "选择照片", busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.pick_photo_for_sheet(None, cx))))
-                .child(outline_btn("btn-photo-paste", "粘贴截图或照片", busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.paste_photo_into_sheet(cx)))));
-
-        // 落墨显影：纸面与参考线静止，只有笔迹墨层 280ms 从纸白里显出来（位置从第 0 帧就在基线上）
-        let ink_layer = div().w(px(280.)).h(px(280.)).child(img(stroke_arc).w(px(280.)).h(px(280.)))
-            .with_animation(
-                SharedString::from(reveal_id),
-                Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()),
-                |el: Div, d: f32| el.opacity(0.08 + 0.92 * d),
-            );
-
-        let right_col = div().flex_1().min_w(px(0.)).flex().flex_col().gap_2()
-            .child(section_title("收进字体后的样子"))
-            .child(
-                div().flex().justify_center()
-                    .child(
-                        div().w(px(280.)).h(px(280.)).border_1().border_color(rgb(RULE)).rounded_sm()
-                            .child(div().relative().w(px(280.)).h(px(280.))
-                                .child(div().absolute().top(px(0.)).left(px(0.)).child(img(paper_bg).w(px(280.)).h(px(280.))))
-                                .child(div().absolute().top(px(0.)).left(px(0.)).child(ink_layer))),
-                    ),
-            )
-            .child(div().flex().gap_3().child(compact_slider("大小", format!("{:.0}%", sc * 100.0), &s_scale))
-                .child(compact_slider("高低", format!("{oy}"), &s_offy)))
-            .child(div().flex().gap_3().child(compact_slider("左右位置", format!("{ox}"), &s_offx))
-                .child(compact_slider("字间距", format!("{adv}"), &s_adv)))
-            .child(div().flex().items_center().justify_between()
-                .child(muted_text("对着浅青基线对齐；换字会自动摆推荐大小。"))
-                .child(outline_btn("btn-photo-reset-adjust", "恢复推荐位置", false)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.apply_photo_defaults_for_current_char(window, cx);
-                        cx.notify();
-                    }))));
+        let left_col = render_photo_left_col(&char_input, thumb, busy, cx);
+        let right_col = render_photo_right_col(self.photo_sheet.as_ref()?, stroke_arc, reveal_id, (adv, ox, oy, sc), cx);
 
         let action_col = div().flex().flex_col().gap_1().items_end()
             .child(div().flex().gap_3()

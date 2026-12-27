@@ -91,8 +91,17 @@ fn draw_vline(buf: &mut RgbaImage, x: i32, y0: i32, y1: i32, color: [u8; 3]) {
     }
 }
 
-/// 在方形稿纸画布上按 em 坐标画用户字形（基线 y_em=0 在画布高度 82% 处）。
-pub fn render_hand_glyph_paper(
+/// 检查器稿纸画布：纸白底 + 浅青参考线 + 用户字形（基线 y_em=0 在画布高度 82% 处）。
+pub fn render_inspector_paper(bez: &BezPath, adv_width: u16, scale: f32, ox: i16, oy: i16, size: u32) -> RgbaImage {
+    render_hand_glyph_inner(bez, adv_width, scale, ox, oy, size, true, false)
+}
+
+/// 透明笔迹墨层（不带参考线、不带纸色）：网格缩略图直接显示，校样面板叠在静态稿纸底图上做落墨显影。
+pub fn render_ink_overlay(bez: &BezPath, adv_width: u16, scale: f32, ox: i16, oy: i16, size: u32) -> RgbaImage {
+    render_hand_glyph_inner(bez, adv_width, scale, ox, oy, size, false, true)
+}
+
+fn render_hand_glyph_inner(
     bez: &BezPath,
     adv_width: u16,
     scale: f32,
@@ -195,19 +204,22 @@ pub fn render_ref_glyph_in_box(ch: char, size: u32, rgb_color: [u8; 3], alpha: f
 /// 打字试试实时排版条：把输入字符用当前笔迹绘制（缺字用浅灰参照字提示），超宽时自动两行排布。
 /// `kerning` 为字偶距微调（(左字,右字)->步进增减 font units，负数收紧），仅作用于两边都有真实手写字形且非缺字的相邻对。
 /// 返回 `(RGBA 图, 去重后的缺字列表)`。
-pub fn render_typing_strip(
-    items: &[(char, Option<Arc<BezPath>>, u16, i16, i16, f32)],
-    kerning: &std::collections::BTreeMap<(char, char), i16>,
-    max_w: u32,
-) -> (RgbaImage, Vec<char>) {
-    let max_w = max_w.max(260);
+fn collect_missing_chars(items: &[(char, Option<Arc<BezPath>>, u16, i16, i16, f32)]) -> Vec<char> {
     let mut missing = Vec::new();
     for (ch, b, _, _, _, _) in items {
         if b.is_none() && !missing.contains(ch) && *ch != ' ' {
             missing.push(*ch);
         }
     }
+    missing
+}
 
+/// 打字条排版折行阶段：确定缩放系数 `scale_k` 与每行包含的字符下标序列（最多 2 行）。
+fn layout_typing_lines(
+    items: &[(char, Option<Arc<BezPath>>, u16, i16, i16, f32)],
+    kerning: &std::collections::BTreeMap<(char, char), i16>,
+    max_w: u32,
+) -> (Vec<Vec<usize>>, f64) {
     // 优先尝试一行放下：若缩小后字高仍清晰可读（>= 46px 行高对应字高）就用单行，否则用舒适字号排两行
     let is_closing_punct = |ch: char| matches!(ch, '，' | '。' | '、' | '！' | '？' | '；' | '：' | ',' | '.' | '!' | '?' | ';' | ':' | ')' | '）');
     let total_em: f64 = items.iter().map(|x| x.2 as f64).sum::<f64>().max(1000.0);
@@ -225,7 +237,7 @@ pub fn render_typing_strip(
         let mut cur_w = 0.0;
         for (i, (ch, b_opt, adv, _, _, _)) in items.iter().enumerate() {
             let a = *adv as f64;
-            // 折行预估与实际步进用同一对间距规则：同非空行首字不接前一字的 Kerning
+            // 折行预估与实际步进用同一对间距规则：非空行首字不接前一字的 Kerning
             let kern_step = if cur_line.is_empty() {
                 0.0
             } else {
@@ -245,23 +257,42 @@ pub fn render_typing_strip(
         if lines.len() <= 2 { break; }
         scale_k *= 0.86;
     }
+    (lines, scale_k)
+}
 
-    // 计算最长的实际行宽（像素），包含相邻字对的 Kerning 调整，保证画布右缘与实际排版末字一致贴合
-    let line_px_w = |line: &Vec<usize>| -> f64 {
-        let mut w_em = 0.0f64;
-        for (pos, &idx) in line.iter().enumerate() {
-            let (ch, bez, adv, _, _, _) = &items[idx];
-            let prev = if pos == 0 {
-                None
-            } else {
-                let pidx = line[pos - 1];
-                Some((items[pidx].0, items[pidx].1.is_some()))
-            };
-            w_em += *adv as f64 + pair_kern_delta(kerning, prev, (*ch, bez.is_some())) as f64;
-        }
-        w_em * scale_k
-    };
-    let max_line_px = lines.iter().map(line_px_w).fold(0.0f64, f64::max);
+/// 单行实际像素宽（含相邻字对 Kerning 调整，保证画布右缘与末字贴合）。
+fn typing_line_width_px(
+    items: &[(char, Option<Arc<BezPath>>, u16, i16, i16, f32)],
+    kerning: &std::collections::BTreeMap<(char, char), i16>,
+    line: &[usize],
+    scale_k: f64,
+) -> f64 {
+    let mut w_em = 0.0f64;
+    for (pos, &idx) in line.iter().enumerate() {
+        let (ch, bez, adv, _, _, _) = &items[idx];
+        let prev = if pos == 0 {
+            None
+        } else {
+            let pidx = line[pos - 1];
+            Some((items[pidx].0, items[pidx].1.is_some()))
+        };
+        w_em += *adv as f64 + pair_kern_delta(kerning, prev, (*ch, bez.is_some())) as f64;
+    }
+    w_em * scale_k
+}
+
+/// 打字试试实时排版条：把输入字符用当前笔迹绘制（缺字用浅灰参照字提示），超宽时自动两行排布。
+/// `kerning` 为字偶距微调（(左字,右字)->步进增减 font units，负数收紧），仅作用于两边都有真实手写字形且非缺字的相邻对。
+/// 返回 `(RGBA 图, 去重后的缺字列表)`。
+pub fn render_typing_strip(
+    items: &[(char, Option<Arc<BezPath>>, u16, i16, i16, f32)],
+    kerning: &std::collections::BTreeMap<(char, char), i16>,
+    max_w: u32,
+) -> (RgbaImage, Vec<char>) {
+    let max_w = max_w.max(260);
+    let missing = collect_missing_chars(items);
+    let (lines, scale_k) = layout_typing_lines(items, kerning, max_w);
+    let max_line_px = lines.iter().map(|line| typing_line_width_px(items, kerning, line, scale_k)).fold(0.0f64, f64::max);
     let w = (max_line_px + 32.0).ceil() as u32 + 2;
     let line_h = (1060.0 * scale_k).max(46.0);
     let h = (lines.len().max(1) as f64 * line_h + 16.0).ceil() as u32;
@@ -336,7 +367,7 @@ pub fn prompt_font_glyph_for(custom_face: Option<&ttf_parser::Face<'_>>, ch: cha
     ref_glyph_bez(ch).map(|(b, _)| (b.as_ref().clone(), ref_upem()))
 }
 
-/// 校样稿纸的静态底图（纸白 + 浅青基线/腰线/字身参考框），与 render_hand_glyph_paper 坐标完全一致。
+/// 校样稿纸的静态底图（纸白 + 浅青基线/腰线/字身参考框），与 render_ink_overlay 坐标完全一致。
 /// 把底图和笔迹墨层分开，落墨显影动画只需对墨层图片调透明度，不每帧重画光栅。
 pub fn paper_guide_canvas(size: u32) -> RgbaImage {
     let mut buf = RgbaImage::from_pixel(size, size, Rgba([255, 255, 255, 255]));

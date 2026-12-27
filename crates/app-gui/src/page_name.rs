@@ -108,44 +108,8 @@ impl StudioApp {
         let pages = if chars.is_empty() { 0 } else { (chars.len() + preset.capacity() - 1) / preset.capacity() };
         let minutes = (chars.len() * 8 + 59) / 60;
 
-        let presets_row = all_presets().into_iter().fold(
-            div().flex().gap_3(),
-            |row, p| {
-                let selected = p.id == preset.id;
-                let desc = format!("每页 {} 格（{} 列 × {} 行）", p.capacity(), p.cols, p.rows);
-                row.child(
-                    div()
-                        .id(SharedString::from(format!("preset-card-{}", p.id)))
-                        .flex_1().cursor_pointer()
-                        .bg(rgb(if selected { SOFT_PINE_BG } else { SHEET }))
-                        .border_1()
-                        .border_color(rgb(if selected { PINE } else { RULE }))
-                        .rounded_md().p_3()
-                        .flex().flex_col().gap_1()
-                        .child(div().text_size(px(14.)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child(p.label_zh))
-                        .child(muted_text(desc))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.preset_id = p.id.to_string();
-                            cx.notify();
-                        })),
-                )
-            },
-        );
-
-        let mut actions = div().flex().flex_wrap().gap_3().pt_1()
-            .child(primary_btn("btn-generate-pdf", "生成字帖 PDF", self.busy || self.project.is_none())
-                .on_click(cx.listener(|this, _, _, cx| this.generate_sheet_from_input(cx))));
-
-        if let Some(pdf) = self.last_exported_pdf.clone() {
-            let pdf_open = pdf.clone();
-            actions = actions
-                .child(outline_btn("btn-open-pdf", "打开 PDF 查看", false)
-                    .on_click(move |_, _, cx| cx.open_with_system(&pdf_open)))
-                .child(outline_btn("btn-reveal-pdf", "打开所在文件夹", false)
-                    .on_click(move |_, _, cx| cx.reveal_path(&pdf)))
-                .child(outline_btn("btn-go-import-after-print", "印好了，去收手迹", false)
-                    .on_click(cx.listener(|this, _, _, cx| { this.step = crate::logic::Step::Import; cx.notify(); })));
-        }
+        let presets_row = self.render_preset_cards_row(cx);
+        let actions = self.render_print_actions(cx);
 
         let left = div()
             .flex_1().max_w(px(680.)).min_w(px(0.)).id("print-left-scroll").overflow_y_scroll().pr(px(4.0)).flex().flex_col().gap_4()
@@ -223,5 +187,46 @@ impl StudioApp {
             .child(muted_text(format!("{}：实际整页 {} 列 × {} 行，四角印定位黑块、底部印二维码编号。", preset.label_zh, preset.cols, preset.rows)));
 
         div().size_full().flex().gap_5().p(px(20.)).overflow_hidden().child(left).child(right).into_any_element()
+    }
+
+    fn render_preset_cards_row(&self, cx: &mut Context<Self>) -> Div {
+        let cur_id = self.preset_id.as_str();
+        all_presets().into_iter().fold(div().flex().gap_3(), |row, p| {
+            let selected = p.id == cur_id;
+            let desc = format!("每页 {} 格（{} 列 × {} 行）", p.capacity(), p.cols, p.rows);
+            row.child(
+                div()
+                    .id(SharedString::from(format!("preset-card-{}", p.id)))
+                    .flex_1().cursor_pointer()
+                    .bg(rgb(if selected { SOFT_PINE_BG } else { SHEET }))
+                    .border_1()
+                    .border_color(rgb(if selected { PINE } else { RULE }))
+                    .rounded_md().p_3()
+                    .flex().flex_col().gap_1()
+                    .child(div().text_size(px(14.)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child(p.label_zh))
+                    .child(muted_text(desc))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preset_id = p.id.to_string();
+                        cx.notify();
+                    })),
+            )
+        })
+    }
+
+    fn render_print_actions(&self, cx: &mut Context<Self>) -> Div {
+        let mut actions = div().flex().flex_wrap().gap_3().pt_1()
+            .child(primary_btn("btn-generate-pdf", "生成字帖 PDF", self.busy || self.project.is_none())
+                .on_click(cx.listener(|this, _, _, cx| this.generate_sheet_from_input(cx))));
+        if let Some(pdf) = self.last_exported_pdf.clone() {
+            let pdf_open = pdf.clone();
+            actions = actions
+                .child(outline_btn("btn-open-pdf", "打开 PDF 查看", false)
+                    .on_click(move |_, _, cx| cx.open_with_system(&pdf_open)))
+                .child(outline_btn("btn-reveal-pdf", "打开所在文件夹", false)
+                    .on_click(move |_, _, cx| cx.reveal_path(&pdf)))
+                .child(outline_btn("btn-go-import-after-print", "印好了，去收手迹", false)
+                    .on_click(cx.listener(|this, _, _, cx| { this.step = crate::logic::Step::Import; cx.notify(); })));
+        }
+        actions
     }
 }

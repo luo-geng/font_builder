@@ -407,7 +407,7 @@ impl StudioApp {
         let key = (cand.id.clone(), adv, ox, oy, sc.to_bits());
         if let Some(t) = self.thumb_cache.get(&key) { return Some(t); }
         let bez = self.active_bez(ch)?;
-        let img = crate::render_img::render_hand_glyph_paper(&bez, adv, sc, ox, oy, 96, false, true);
+        let img = crate::render_img::render_ink_overlay(&bez, adv, sc, ox, oy, 96);
         let arc = crate::render_img::rgba_to_render_image(img);
         self.thumb_cache.insert(key, arc.clone());
         Some(arc)

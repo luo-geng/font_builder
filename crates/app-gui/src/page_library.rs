@@ -10,7 +10,7 @@ use gpui_kit::uniform_list;
 use core_model::{codepoint_key, parse_codepoint_key};
 
 use crate::logic::{Filter, Step, compute_missing, glyph_matches_filter};
-use crate::render_img::{render_hand_glyph_paper, render_typing_strip, rgba_to_render_image};
+use crate::render_img::{render_inspector_paper, render_typing_strip, rgba_to_render_image};
 use crate::studio::StudioApp;
 use crate::theme::{INK, MUTED, PINE, RULE, SHEET};
 use crate::ui_parts::*;
@@ -27,9 +27,37 @@ struct CellUi {
 
 impl StudioApp {
     pub(crate) fn render_library_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (filtered, done_count, target_count) = self.filtered_library();
+        let cols = if self.selected_char.is_some() { 5 } else { 8 };
+
+        let filter_bar = Filter::ALL.into_iter().fold(div().flex().flex_wrap().gap_1(), |row, f| {
+            row.child(
+                toggle_btn(format!("filter-{}", f.label()), f.label(), false, self.filter == f)
+                    .on_click(cx.listener(move |this, _, _, cx| { this.filter = f; cx.notify(); })),
+            )
+        });
+
+        let filter_info = div().flex().flex_wrap().items_center().justify_between().gap_2().w_full()
+            .child(filter_bar)
+            .child(muted_text(format!("已写好 {done_count} 字{} · 当前 {} 格",
+                if target_count > 0 { format!(" / 目标 {target_count}") } else { String::new() }, filtered.len())));
+
+        let grid = self.render_glyph_grid(filtered, cols, cx);
+        let typing_bar = self.render_typing_bar(window, cx);
+        let left_col = div()
+            .flex_1().min_w(px(0.)).flex().flex_col().gap_3().min_h(px(0.))
+            .child(filter_info)
+            .child(grid)
+            .child(typing_bar);
+        let inspector: Option<AnyElement> = self.selected_char.map(|ch| self.render_inspector(ch, cx));
+
+        div().size_full().flex().gap_4().p(px(16.)).overflow_hidden().child(left_col).children(inspector).into_any_element()
+    }
+
+    /// 当前筛选条件下的字符序列与进度计数（带缓存，避免每帧重建大列表）。
+    fn filtered_library(&mut self) -> (Arc<Vec<char>>, usize, usize) {
         let done_count = crate::logic::done_char_count(&self.glyphs);
         let target_count = self.target_chars.len();
-        let cols = if self.selected_char.is_some() { 5 } else { 8 };
 
         // 列表筛选只在字库版本、筛选条件、列数模式变化时重算；动画/悬停/无关重绘直接复用 Arc 切片
         let filtered: Arc<Vec<char>> = match &self.lib_filter_cache {
@@ -51,18 +79,11 @@ impl StudioApp {
             }
         };
 
-        let filter_bar = Filter::ALL.into_iter().fold(div().flex().flex_wrap().gap_1(), |row, f| {
-            row.child(
-                toggle_btn(format!("filter-{}", f.label()), f.label(), false, self.filter == f)
-                    .on_click(cx.listener(move |this, _, _, cx| { this.filter = f; cx.notify(); })),
-            )
-        });
+        (filtered, done_count, target_count)
+    }
 
-        let filter_info = div().flex().flex_wrap().items_center().justify_between().gap_2().w_full()
-            .child(filter_bar)
-            .child(muted_text(format!("已写好 {done_count} 字{} · 当前 {} 格",
-                if target_count > 0 { format!(" / 目标 {target_count}") } else { String::new() }, filtered.len())));
-
+    /// 字格网格：只渲染当前筛选列表；缩略图在 uniform_list 闭包内对可见行按需生成。
+    fn render_glyph_grid(&mut self, filtered: Arc<Vec<char>>, cols: usize, cx: &mut Context<Self>) -> AnyElement {
         // 只按行号索引字符切片，不为每行分配 Vec；缩略图在 uniform_list 闭包里按可见行按需生成
         let row_count = filtered.len().div_ceil(cols);
         let weak = cx.weak_entity();
@@ -146,7 +167,11 @@ impl StudioApp {
                 )
                 .into_any_element()
         };
+        grid
+    }
 
+    /// 底部「打字试试」与英文间距面板：只在本句字符参数或字偶距变化时重排预览图。
+    fn render_typing_bar(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let phrase = self.phrase_input.read(cx).value().to_string();
         let missing = compute_missing(&phrase, &self.glyphs);
         let vw: f32 = window.viewport_size().width.into();
@@ -203,16 +228,7 @@ impl StudioApp {
                     ),
             )
             .when(self.show_kerning_panel, |d| d.child(self.render_kerning_section(cx)));
-
-let left_col = div()
-            .flex_1().min_w(px(0.)).flex().flex_col().gap_3().min_h(px(0.))
-            .child(filter_info)
-            .child(grid)
-            .child(typing_bar);
-
-        let inspector: Option<AnyElement> = self.selected_char.map(|ch| self.render_inspector(ch, cx));
-
-        div().size_full().flex().gap_4().p(px(16.)).overflow_hidden().child(left_col).children(inspector).into_any_element()
+        typing_bar
     }
 
     fn render_inspector(&mut self, ch: char, cx: &mut Context<Self>) -> AnyElement {
@@ -226,7 +242,7 @@ let left_col = div()
         let cached = self.inspector_cache.as_ref().and_then(|(k, arc)| if k == &key { Some(arc.clone()) } else { None });
         let canvas_arc = cached.unwrap_or_else(|| {
             let img = if let Some(bez) = self.active_bez(ch) {
-                render_hand_glyph_paper(&bez, adv, sc, ox, oy, 204, true, false)
+                render_inspector_paper(&bez, adv, sc, ox, oy, 204)
             } else {
                 crate::render_img::render_ref_glyph_in_box(ch, 204, [0xC4, 0xCF, 0xC9], 0.8)
             };

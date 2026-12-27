@@ -155,63 +155,71 @@ fn target_offset_kerning(ls: &PreparedShape, rs: &PreparedShape, target_gap: f64
     if safe_k >= 8 { Some(-(safe_k as i16).clamp(8, 600)) } else { None }
 }
 
+fn prepare_shape(g: &GlyphInput) -> Option<PreparedShape> {
+    if !is_kern_candidate_char(g.ch) { return None; }
+    let bez = g.outline.as_ref().filter(|b| !b.elements().is_empty())?;
+    let adv = crate::compile::u16_advance(g.advance_width);
+    let adjusted = apply_adjustment(bez, adv, g.scale, g.offset_x, g.offset_y);
+    let rings = flatten_to_rings(&adjusted);
+    let bb = adjusted.bounding_box();
+    if rings.is_empty() || bb.height() <= 1.0 { return None; }
+    Some(PreparedShape { rings, adv: adv as f64, y_min: bb.y0, y_max: bb.y1 })
+}
+
+/// 估算单对 `(l, r)` 的推荐 Kerning 值（不含 0 或幅度 <8 的无感调整；不在目标范围内的组合返回 None）。
+fn estimate_pair_value(l: char, r: char, ls: &PreparedShape, rs: &PreparedShape) -> Option<i16> {
+    let l_alpha = l.is_ascii_alphabetic();
+    let r_alpha = r.is_ascii_alphabetic();
+    let is_punct = is_whitelisted_punct_pair(l, r);
+    if !(l_alpha && r_alpha || is_punct) { return None; }
+
+    // 取两个形状垂直墨迹范围的重叠区间：字母对自然落在主体带，高位引号对标点也自动落在引号所在高度
+    let y_lo = ls.y_min.max(rs.y_min);
+    let y_hi = ls.y_max.min(rs.y_max);
+    let mut gaps: Vec<f64> = Vec::new();
+    if y_hi - y_lo >= 20.0 {
+        for i in 1..=SAMPLE_ROWS {
+            let y = y_lo + (y_hi - y_lo) * (i as f64 / (SAMPLE_ROWS as f64 + 1.0));
+            if let (Some((_, l_right)), Some((r_left, _))) = (slice_x_bounds(&ls.rings, y), slice_x_bounds(&rs.rings, y)) {
+                gaps.push((r_left + ls.adv) - l_right);
+            }
+        }
+    }
+    if gaps.len() < 3 {
+        // 重叠高度不足或有效截面太少：白名单标点搭配退到水平目标净空法
+        if is_punct {
+            let tg = if is_cjk_or_fullwidth(l) { 50.0 } else { 45.0 };
+            return target_offset_kerning(ls, rs, tg);
+        }
+        return None;
+    }
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let g_med = gaps[gaps.len() / 2]; // 中位数抗个别凸出笔端干扰
+    let min_gap = gaps[0];           // 最紧的一行间隙决定最多能收紧多少而不撞笔画
+    let target_gap = if l_alpha && r_alpha { 115.0 } else { 72.0 };
+
+    let k0 = (target_gap - g_med).round();
+    // 防重叠硬约束：收紧 |k| 后最紧行间隙不得低于 -15（允许最多 15 单位视觉嵌入，绝不让笔画重叠撞死）
+    let k_min_allowed = (-15.0 - min_gap).ceil();
+    let k = k0.clamp(k_min_allowed.min(0.0), 180.0).clamp(-150.0, 180.0) as i16;
+    if k.abs() >= 8 { Some(k) } else { None }
+}
+
 /// 基于当前选用候选经微调后的最终 em 轮廓估算推荐 Kerning（值为正=拉开，为负=收紧，单位 font units）。
 /// 返回值不含 0 与过小（<8）无感调整，键为 `kerning_key` 格式。
 pub fn auto_kern_pairs(glyphs: &[GlyphInput]) -> BTreeMap<String, i16> {
     // 预计算每个字的最终 em 轮廓（与 compile_ttf 中 apply_adjustment 完全一致）及折线环
     let mut shapes: BTreeMap<char, PreparedShape> = BTreeMap::new();
     for g in glyphs {
-        if !is_kern_candidate_char(g.ch) { continue; }
-        let Some(bez) = g.outline.as_ref().filter(|b| !b.elements().is_empty()) else { continue };
-        let adv = crate::compile::u16_advance(g.advance_width);
-        let adjusted = apply_adjustment(bez, adv, g.scale, g.offset_x, g.offset_y);
-        let rings = flatten_to_rings(&adjusted);
-        let bb = adjusted.bounding_box();
-        if !rings.is_empty() && bb.height() > 1.0 {
-            shapes.insert(g.ch, PreparedShape { rings, adv: adv as f64, y_min: bb.y0, y_max: bb.y1 });
+        if let Some(shape) = prepare_shape(g) {
+            shapes.insert(g.ch, shape);
         }
     }
 
     let mut out = BTreeMap::new();
     for (&l, ls) in &shapes {
         for (&r, rs) in &shapes {
-            let l_alpha = l.is_ascii_alphabetic();
-            let r_alpha = r.is_ascii_alphabetic();
-            let is_punct = is_whitelisted_punct_pair(l, r);
-            if !(l_alpha && r_alpha || is_punct) { continue; }
-
-            // 取两个形状垂直墨迹范围的重叠区间：字母对自然落在主体带，高位引号对标点也自动落在引号所在高度
-            let y_lo = ls.y_min.max(rs.y_min);
-            let y_hi = ls.y_max.min(rs.y_max);
-            let mut gaps: Vec<f64> = Vec::new();
-            if y_hi - y_lo >= 20.0 {
-                for i in 1..=SAMPLE_ROWS {
-                    let y = y_lo + (y_hi - y_lo) * (i as f64 / (SAMPLE_ROWS as f64 + 1.0));
-                    if let (Some((_, l_right)), Some((r_left, _))) = (slice_x_bounds(&ls.rings, y), slice_x_bounds(&rs.rings, y)) {
-                        gaps.push((r_left + ls.adv) - l_right);
-                    }
-                }
-            }
-            if gaps.len() < 3 {
-                // 重叠高度不足或有效截面太少：白名单标点搭配退到水平目标净空法
-                if is_punct {
-                    let tg = if is_cjk_or_fullwidth(l) { 50.0 } else { 45.0 };
-                    if let Some(k) = target_offset_kerning(ls, rs, tg) {
-                        out.insert(kerning_key(l, r), k);
-                    }
-                }
-                continue;
-            }
-            gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let g_med = gaps[gaps.len() / 2]; // 中位数抗个别凸出笔端干扰
-            let min_gap = gaps[0];           // 最紧的一行间隙决定最多能收紧多少而不撞笔画
-            let target_gap = if l_alpha && r_alpha { 115.0 } else { 72.0 };
-
-            let k0 = (target_gap - g_med).round();
-            // 防重叠硬约束：收紧 |k| 后最紧行间隙不得低于 -15（允许最多 15 单位视觉嵌入，绝不让笔画重叠撞死）
-            let k_min_allowed = (-15.0 - min_gap).ceil();
-            let k = k0.clamp(k_min_allowed.min(0.0), 180.0).clamp(-150.0, 180.0) as i16;
-            if k.abs() >= 8 {
+            if let Some(k) = estimate_pair_value(l, r, ls, rs) {
                 out.insert(kerning_key(l, r), k);
             }
         }

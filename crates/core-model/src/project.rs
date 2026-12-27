@@ -163,8 +163,33 @@ impl Project {
     ) -> Result<MergeStats, String> {
         let _guard = glyphs_write_lock();
         let mut glyphs = self.load_glyphs()?;
+        let (mut stats, orphan_svgs) = self.merge_batch_into_map(&mut glyphs, items, policy)?;
+        self.save_glyphs(&glyphs)?;
+
+        // 只清理本次替换且不再被任何条目引用的旧 SVG 文件：必须在 glyphs.json 写盘成功后再删（精准清理自己的孤儿文件）。
+        if !orphan_svgs.is_empty() {
+            let referenced: BTreeSet<&str> = glyphs
+                .values()
+                .flat_map(|g| g.candidates.iter().map(|c| c.svg_path.as_str()))
+                .collect();
+            for rel in orphan_svgs {
+                if !referenced.contains(rel.as_str()) {
+                    let _ = fs::remove_file(self.root.join(rel));
+                }
+            }
+        }
+        stats.total_chars_written = stats.added_new + stats.added_candidate + stats.overwritten;
+        Ok(stats)
+    }
+
+    /// 在持锁状态把一批导入项合并进内存表（并写入新增 SVG 文件），返回统计与被替换的旧 SVG 相对路径。
+    fn merge_batch_into_map(
+        &self,
+        glyphs: &mut BTreeMap<String, GlyphEntry>,
+        items: Vec<ImportItem>,
+        policy: ConflictPolicy,
+    ) -> Result<(MergeStats, BTreeSet<String>), String> {
         let mut stats = MergeStats::default();
-        // 收集被替换后不再被引用的旧 SVG，确认 JSON 写盘成功后再清理。
         let mut orphan_svgs: BTreeSet<String> = BTreeSet::new();
 
         for item in items {
@@ -231,23 +256,7 @@ impl Project {
             );
             stats.added_new += 1;
         }
-
-        self.save_glyphs(&glyphs)?;
-
-        // 只清理本次替换且不再被任何条目引用的旧 SVG 文件（精准清理自己的孤儿文件）。
-        if !orphan_svgs.is_empty() {
-            let referenced: BTreeSet<&str> = glyphs
-                .values()
-                .flat_map(|g| g.candidates.iter().map(|c| c.svg_path.as_str()))
-                .collect();
-            for rel in orphan_svgs {
-                if !referenced.contains(rel.as_str()) {
-                    let _ = fs::remove_file(self.root.join(rel));
-                }
-            }
-        }
-        stats.total_chars_written = stats.added_new + stats.added_candidate + stats.overwritten;
-        Ok(stats)
+        Ok((stats, orphan_svgs))
     }
 
     /// 确保空格等无轮廓字在 `glyphs.json` 中显式登记字宽（空格不需写 SVG）。

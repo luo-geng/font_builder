@@ -197,6 +197,13 @@ pub fn subpaths_to_bez(subpaths: &[SubPath]) -> BezPath {
 }
 
 /// 将完整 BezPath（Y 向上、基线 y=0）转成 Y 向下、标准 viewBox 的 SVG 字符串。
+fn push_svg_cubic(d: &mut String, c1: Point, c2: Point, p: Point, baseline_y: f64) {
+    let (x1, y1) = (c1.x, baseline_y - c1.y);
+    let (x2, y2) = (c2.x, baseline_y - c2.y);
+    let (x, y) = (p.x, baseline_y - p.y);
+    d.push_str(&format!("C{x1:.2} {y1:.2} {x2:.2} {y2:.2} {x:.2} {y:.2} "));
+}
+
 /// `baseline_y` 是基线在 SVG 纵坐标系中的位置（默认 850，对应 viewBox 高度 1050）。
 pub fn write_glyph_svg(bez: &BezPath, baseline_y: f32) -> String {
     let mut d = String::new();
@@ -218,17 +225,11 @@ pub fn write_glyph_svg(bez: &BezPath, baseline_y: f32) -> String {
                 // 二次贝塞尔精确升阶为三次贝塞尔：c1 = p0 + 2/3(qc-p0), c2 = p3 + 2/3(qc-p3)
                 let c1 = cur.lerp(qc, 2.0 / 3.0);
                 let c2 = p.lerp(qc, 2.0 / 3.0);
-                let (x1, y1) = flip(c1);
-                let (x2, y2) = flip(c2);
-                let (x, y) = flip(p);
-                d.push_str(&format!("C{x1:.2} {y1:.2} {x2:.2} {y2:.2} {x:.2} {y:.2} "));
+                push_svg_cubic(&mut d, c1, c2, p, baseline_y as f64);
                 cur = p;
             }
             PathEl::CurveTo(c1, c2, p) => {
-                let (x1, y1) = flip(c1);
-                let (x2, y2) = flip(c2);
-                let (x, y) = flip(p);
-                d.push_str(&format!("C{x1:.2} {y1:.2} {x2:.2} {y2:.2} {x:.2} {y:.2} "));
+                push_svg_cubic(&mut d, c1, c2, p, baseline_y as f64);
                 cur = p;
             }
             PathEl::ClosePath => {

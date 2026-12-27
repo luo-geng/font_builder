@@ -163,6 +163,108 @@ fn glyph_poly_for_face(face: &ttf_parser::Face, ch: char, em_mm: f64) -> Option<
 
 /// 纯内存生成多页字帖 PDF（提示字为矢量轮廓，页脚编号为标准 Helvetica，不嵌任何外部字体）。
 /// `prompt_font` 为可选本地提示字体；缺某个字形时逐字回退到内置霞鹜文楷。
+type PromptPoly = (Polygon, f64, f64);
+
+/// 预收集所有页要印的提示字多边形（按字缓存，跨格跨页复用；本地提示字体缺字回退霞鹜文楷）。
+fn cache_prompt_polygons(
+    preset: &Preset,
+    pages: &[(String, TemplateEntry)],
+    custom_face: Option<&ttf_parser::Face<'_>>,
+    default_face: &ttf_parser::Face<'_>,
+) -> HashMap<char, Option<PromptPoly>> {
+    let mut cache: HashMap<char, Option<PromptPoly>> = HashMap::new();
+    for (_, entry) in pages {
+        for c in &entry.cells {
+            if let Some(ch) = c.ch() {
+                if !cache.contains_key(&ch) {
+                    let poly = custom_face
+                        .and_then(|f| glyph_poly_for_face(f, ch, preset.prompt_em_mm))
+                        .or_else(|| glyph_poly_for_face(default_face, ch, preset.prompt_em_mm));
+                    cache.insert(ch, poly);
+                }
+            }
+        }
+    }
+    cache
+}
+
+/// 生成单页 PDF 的全部绘图指令：定位黑块 -> 浅青参考线与框 -> 矢量提示字 -> 页脚 QR 与人眼可读编号。
+fn build_sheet_page_ops(
+    preset: &Preset,
+    entry: &TemplateEntry,
+    page_id: &str,
+    proj8: &str,
+    page_num: usize,
+    total_pages: usize,
+    glyph_cache: &HashMap<char, Option<PromptPoly>>,
+) -> Result<Vec<Op>, String> {
+    let mut ops: Vec<Op> = Vec::new();
+
+    // 四角实心黑定位块
+    ops.push(Op::SetFillColor { col: rgb_color((0.0, 0.0, 0.0)) });
+    for mr in preset.marker_rects_mm() {
+        ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&mr, PaintMode::Fill) });
+    }
+
+    // 书写框：浅青参考线 + 黑框
+    for c in &entry.cells {
+        let (row, col) = (c.row, c.col);
+        let b = preset.box_rect_mm(row, col);
+        ops.push(Op::SetOutlineColor { col: rgb_color(GUIDE_RGB) });
+        ops.push(Op::SetOutlineThickness { pt: mm_to_pt(0.25) });
+        let pad = preset.inner_inset_mm() * 0.5;
+        push_line(&mut ops, b.x + pad, b.y_top + b.h * 0.5, b.right() - pad, b.y_top + b.h * 0.5);
+        let base_y = preset.baseline_y_top_mm(row, col);
+        push_line(&mut ops, b.x + pad, base_y, b.right() - pad, base_y);
+        push_line(&mut ops, b.cx(), b.y_top + pad, b.cx(), b.bottom() - pad);
+
+        ops.push(Op::SetOutlineColor { col: rgb_color((0.08, 0.08, 0.08)) });
+        ops.push(Op::SetOutlineThickness { pt: mm_to_pt(BOX_BORDER_MM) });
+        ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&b, PaintMode::Stroke) });
+    }
+
+    // 提示字：矢量填充轮廓（深墨色，水平按 advance 居中在书写框上方，阅读器零依赖）
+    ops.push(Op::SetFillColor { col: rgb_color((0.14, 0.16, 0.18)) });
+    for c in &entry.cells {
+        let Some(ch) = c.ch() else { continue };
+        let Some(Some((poly, min_y_local, cx_local))) = glyph_cache.get(&ch) else { continue };
+        let b = preset.box_rect_mm(c.row, c.col);
+        // 公共公式：墨迹下缘距框顶固定 1.2mm，横向居中于书写框中心
+        let r_mm = preset.prompt_rect_mm(c.row, c.col, 0.0, 0.0, 1000.0);
+        let target_bottom_pt = mm_to_pt_f(A4_H_MM - r_mm.bottom()) as f32;
+        let offset_x = mm_to_pt_f(b.cx()) as f32 - *cx_local as f32;
+        let offset_y = target_bottom_pt - *min_y_local as f32;
+
+        let mut placed = poly.clone();
+        for ring in &mut placed.rings {
+            for p in &mut ring.points {
+                p.p.x = Pt(p.p.x.0 + offset_x);
+                p.p.y = Pt(p.p.y.0 + offset_y);
+            }
+        }
+        ops.push(Op::DrawPolygon { polygon: placed });
+    }
+
+    // 页脚 QR 与人眼可读编号
+    let payload = encode_qr_payload(proj8, page_id);
+    let qr = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M)
+        .map_err(|e| format!("QR 编码失败: {e:?}"))?;
+    let qr_rect = preset.qr_rect_mm();
+    push_qr_ops(&mut ops, &qr, &qr_rect);
+
+    ops.push(Op::SetFillColor { col: rgb_color((0.1, 0.1, 0.1)) });
+    push_show_text(
+        &mut ops, PdfFontHandle::Builtin(BuiltinFont::Helvetica), 11.0,
+        mm_to_pt(qr_rect.right() + 7.0), mm_to_pt(A4_H_MM - 275.0), page_id.to_string(),
+    );
+    push_show_text(
+        &mut ops, PdfFontHandle::Builtin(BuiltinFont::Helvetica), 9.5,
+        mm_to_pt(qr_rect.right() + 7.0), mm_to_pt(A4_H_MM - 284.0),
+        format!("Sheet {page_num} / {total_pages}"),
+    );
+    Ok(ops)
+}
+
 pub fn build_template_pdf_bytes(
     preset: &Preset,
     pages: &[(String, TemplateEntry)],
@@ -177,92 +279,13 @@ pub fn build_template_pdf_bytes(
 
     let default_face = ttf_parser::Face::parse(PROMPT_FONT_TTF, 0).map_err(|e| format!("提示字体解析失败: {e:?}"))?;
     let custom_face = prompt_font.and_then(|d| ttf_parser::Face::parse(&d.bytes, d.index).ok());
-
-    // 按字缓存局部基线处的多边形轮廓，跨格跨页复用
-    let mut glyph_cache: HashMap<char, Option<(Polygon, f64, f64)>> = HashMap::new();
-    for (_, entry) in pages {
-        for c in &entry.cells {
-            if let Some(ch) = c.ch() {
-                if !glyph_cache.contains_key(&ch) {
-                    let poly = custom_face.as_ref()
-                        .and_then(|f| glyph_poly_for_face(f, ch, preset.prompt_em_mm))
-                        .or_else(|| glyph_poly_for_face(&default_face, ch, preset.prompt_em_mm));
-                    glyph_cache.insert(ch, poly);
-                }
-            }
-        }
-    }
+    let glyph_cache = cache_prompt_polygons(preset, pages, custom_face.as_ref(), &default_face);
 
     let mut doc = PdfDocument::new("Handwritten Font Template");
-    let total_pages = pages.len() as u32;
-
+    let total_pages = pages.len();
     let mut pdf_pages = Vec::with_capacity(pages.len());
     for (idx, (page_id, entry)) in pages.iter().enumerate() {
-        let mut ops: Vec<Op> = Vec::new();
-
-        // 四角实心黑定位块
-        ops.push(Op::SetFillColor { col: rgb_color((0.0, 0.0, 0.0)) });
-        for mr in preset.marker_rects_mm() {
-            ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&mr, PaintMode::Fill) });
-        }
-
-        // 书写框：浅青参考线 + 黑框
-        for c in &entry.cells {
-            let (row, col) = (c.row, c.col);
-            let b = preset.box_rect_mm(row, col);
-            ops.push(Op::SetOutlineColor { col: rgb_color(GUIDE_RGB) });
-            ops.push(Op::SetOutlineThickness { pt: mm_to_pt(0.25) });
-            let pad = preset.inner_inset_mm() * 0.5;
-            push_line(&mut ops, b.x + pad, b.y_top + b.h * 0.5, b.right() - pad, b.y_top + b.h * 0.5);
-            let base_y = preset.baseline_y_top_mm(row, col);
-            push_line(&mut ops, b.x + pad, base_y, b.right() - pad, base_y);
-            push_line(&mut ops, b.cx(), b.y_top + pad, b.cx(), b.bottom() - pad);
-
-            ops.push(Op::SetOutlineColor { col: rgb_color((0.08, 0.08, 0.08)) });
-            ops.push(Op::SetOutlineThickness { pt: mm_to_pt(BOX_BORDER_MM) });
-            ops.push(Op::DrawRectangle { rectangle: rect_top_left_to_pdf(&b, PaintMode::Stroke) });
-        }
-
-        // 提示字：矢量填充轮廓（深墨色，水平按 advance 居中在书写框上方，阅读器零依赖）
-        ops.push(Op::SetFillColor { col: rgb_color((0.14, 0.16, 0.18)) });
-        for c in &entry.cells {
-            let Some(ch) = c.ch() else { continue };
-            let Some(Some((poly, min_y_local, cx_local))) = glyph_cache.get(&ch) else { continue };
-            let b = preset.box_rect_mm(c.row, c.col);
-            // 公共公式：墨迹下缘距框顶固定 1.2mm，横向居中于书写框中心
-            let r_mm = preset.prompt_rect_mm(c.row, c.col, 0.0, 0.0, 1000.0);
-            let target_bottom_pt = mm_to_pt_f(A4_H_MM - r_mm.bottom()) as f32;
-            let offset_x = mm_to_pt_f(b.cx()) as f32 - *cx_local as f32;
-            let offset_y = target_bottom_pt - *min_y_local as f32;
-
-            let mut placed = poly.clone();
-            for ring in &mut placed.rings {
-                for p in &mut ring.points {
-                    p.p.x = Pt(p.p.x.0 + offset_x);
-                    p.p.y = Pt(p.p.y.0 + offset_y);
-                }
-            }
-            ops.push(Op::DrawPolygon { polygon: placed });
-        }
-
-        // 页脚 QR 与人眼可读编号
-        let payload = encode_qr_payload(&proj8, page_id);
-        let qr = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M)
-            .map_err(|e| format!("QR 编码失败: {e:?}"))?;
-        let qr_rect = preset.qr_rect_mm();
-        push_qr_ops(&mut ops, &qr, &qr_rect);
-
-        ops.push(Op::SetFillColor { col: rgb_color((0.1, 0.1, 0.1)) });
-        push_show_text(
-            &mut ops, PdfFontHandle::Builtin(BuiltinFont::Helvetica), 11.0,
-            mm_to_pt(qr_rect.right() + 7.0), mm_to_pt(A4_H_MM - 275.0), page_id.clone(),
-        );
-        push_show_text(
-            &mut ops, PdfFontHandle::Builtin(BuiltinFont::Helvetica), 9.5,
-            mm_to_pt(qr_rect.right() + 7.0), mm_to_pt(A4_H_MM - 284.0),
-            format!("Sheet {} / {}", idx + 1, total_pages),
-        );
-
+        let ops = build_sheet_page_ops(preset, entry, page_id, &proj8, idx + 1, total_pages, &glyph_cache)?;
         pdf_pages.push(PdfPage::new(Mm(A4_W_MM as f32), Mm(A4_H_MM as f32), ops));
     }
 

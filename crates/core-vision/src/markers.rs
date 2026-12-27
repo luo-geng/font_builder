@@ -1,6 +1,6 @@
 use image::GrayImage;
 
-use crate::cc::label_components_4;
+use crate::cc::{Component, label_components_4};
 use crate::homography::marker_centroid_in_window;
 use core_template::preset::{CANONICAL_H, CANONICAL_W, MARKER_SIZE_MM, A4_W_MM, PEN_A4};
 
@@ -57,13 +57,32 @@ pub fn detect_markers_on_gray(gray: &GrayImage) -> Option<[(f64, f64); 4]> {
     let (comps, _) = label_components_4(dw, dh, &fg);
 
     let exp_side = MARKER_SIZE_MM / A4_W_MM * dw as f64;
-    let exp_area = exp_side * exp_side;
     let expected = PEN_A4.marker_centers_canon_px().map(|(x, y)| {
         (x / CANONICAL_W as f64 * dw as f64, y / CANONICAL_H as f64 * dh as f64)
     });
+    let chosen = pick_quad_marker_indices(&comps, dw, dh, expected)?;
 
-    let mut chosen: Vec<usize> = Vec::with_capacity(4);
+    let radius = (exp_side * scale * 0.75) as i32;
+    let mut out = [(0.0, 0.0); 4];
     for q in 0..4 {
+        let c = &comps[chosen[q]];
+        let approx = (c.cx() * scale, c.cy() * scale);
+        out[q] = marker_centroid_in_window(gray, approx, radius.max(8));
+    }
+    Some(out)
+}
+
+/// 在四个象限内分别挑「面积/边长/方正度/实心填充率达标且离预设角位最近」的候选连通域下标，且四个角必须互不相同。
+fn pick_quad_marker_indices(
+    comps: &[Component],
+    dw: u32,
+    dh: u32,
+    expected: [(f64, f64); 4],
+) -> Option<[usize; 4]> {
+    let exp_side = MARKER_SIZE_MM / A4_W_MM * dw as f64;
+    let exp_area = exp_side * exp_side;
+    let mut chosen = [0usize; 4];
+    for (q, slot) in chosen.iter_mut().enumerate() {
         let left = q == 0 || q == 3;
         let top = q == 0 || q == 1;
         let mut best: Option<(usize, f64)> = None;
@@ -89,21 +108,12 @@ pub fn detect_markers_on_gray(gray: &GrayImage) -> Option<[(f64, f64); 4]> {
                 best = Some((idx, d2));
             }
         }
-        chosen.push(best?.0);
+        *slot = best?.0;
     }
 
     // 四个角候选必须互不相同
-    let mut uniq = chosen.clone();
+    let mut uniq = chosen.to_vec();
     uniq.sort(); uniq.dedup();
-    if uniq.len() != 4 { return None; }
-
-    let radius = (exp_side * scale * 0.75) as i32;
-    let mut out = [(0.0, 0.0); 4];
-    for q in 0..4 {
-        let c = &comps[chosen[q]];
-        let approx = (c.cx() * scale, c.cy() * scale);
-        out[q] = marker_centroid_in_window(gray, approx, radius.max(8));
-    }
-    Some(out)
+    if uniq.len() != 4 { None } else { Some(chosen) }
 }
 

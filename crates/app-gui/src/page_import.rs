@@ -18,19 +18,7 @@ impl StudioApp {
     }
 
     pub(crate) fn render_import_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut total_ok = 0usize;
-        let mut total_bad = 0usize;
-        let mut includable = 0usize;
-        for b in &self.import_batches {
-            for p in &b.pages {
-                if p.ok.is_some() {
-                    total_ok += 1;
-                    if p.included { includable += 1; }
-                } else {
-                    total_bad += 1;
-                }
-            }
-        }
+        let (total_ok, total_bad, includable) = import_page_counts(&self.import_batches);
 
         let top = div()
             .flex().items_center().justify_between().w_full()
@@ -70,37 +58,7 @@ impl StudioApp {
 
             for (bi, batch) in self.import_batches.iter().enumerate() {
                 for (pi, p) in batch.pages.iter().enumerate() {
-                    let is_ok = p.ok.is_some();
-                    let included = p.included;
-                    let preview_el: AnyElement = match &p.preview {
-                        Some(pv) => img(pv.clone()).w(px(56.)).h(px(79.)).into_any_element(),
-                        None => div().w(px(56.)).h(px(79.)).bg(rgb(0xE9EEEA)).rounded_sm()
-                            .flex().items_center().justify_center().child(muted_text("无预览")).into_any_element(),
-                    };
-
-                    let right_btn: AnyElement = if is_ok {
-                        let label = if included { "保留，入库" } else { "已忽略（点恢复）" };
-                        outline_btn(format!("toggle-import-page-{bi}-{pi}"), label, self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_import_page(bi, pi, cx)))
-                            .into_any_element()
-                    } else {
-                        outline_btn(format!("skip-import-page-{bi}-{pi}"), "需重扫，已排除", true).into_any_element()
-                    };
-
-                    let row = div()
-                        .w_full().flex().items_center().gap_4()
-                        .bg(rgb(SHEET)).border_1()
-                        .border_color(rgb(if !is_ok { CINNABAR } else if included { PINE } else { RULE }))
-                        .rounded_md().p_3()
-                        .child(preview_el)
-                        .child(
-                            div().flex_1().flex().flex_col().gap_1()
-                                .child(muted_text(format!("{}  ·  PDF 第 {} 页", batch.source_name, p.pdf_page_index + 1)))
-                                .child(div().text_size(px(13.)).text_color(rgb(if is_ok { INK } else { CINNABAR })).child(p.summary_text.clone())),
-                        )
-                        .child(right_btn);
-
-                    list = list.child(row);
+                    list = list.child(render_import_page_row(&batch.source_name, bi, pi, p, self.busy, cx));
                 }
             }
 
@@ -127,4 +85,58 @@ impl StudioApp {
 
         div().size_full().flex().flex_col().gap_4().p(px(24.)).child(top).child(body).child(bottom).into_any_element()
     }
+}
+
+fn import_page_counts(batches: &[crate::studio::PendingBatch]) -> (usize, usize, usize) {
+    let (mut total_ok, mut total_bad, mut includable) = (0usize, 0usize, 0usize);
+    for b in batches {
+        for p in &b.pages {
+            if p.ok.is_some() {
+                total_ok += 1;
+                if p.included { includable += 1; }
+            } else {
+                total_bad += 1;
+            }
+        }
+    }
+    (total_ok, total_bad, includable)
+}
+
+fn render_import_page_row(
+    source_name: &str,
+    bi: usize,
+    pi: usize,
+    p: &crate::studio::PendingPage,
+    busy: bool,
+    cx: &mut Context<StudioApp>,
+) -> Div {
+    let is_ok = p.ok.is_some();
+    let included = p.included;
+    let preview_el: AnyElement = match &p.preview {
+        Some(pv) => img(pv.clone()).w(px(56.)).h(px(79.)).into_any_element(),
+        None => div().w(px(56.)).h(px(79.)).bg(rgb(0xE9EEEA)).rounded_sm()
+            .flex().items_center().justify_center().child(muted_text("无预览")).into_any_element(),
+    };
+
+    let right_btn: AnyElement = if is_ok {
+        let label = if included { "保留，入库" } else { "已忽略（点恢复）" };
+        outline_btn(format!("toggle-import-page-{bi}-{pi}"), label, busy)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_import_page(bi, pi, cx)))
+            .into_any_element()
+    } else {
+        outline_btn(format!("skip-import-page-{bi}-{pi}"), "需重扫，已排除", true).into_any_element()
+    };
+
+    div()
+        .w_full().flex().items_center().gap_4()
+        .bg(rgb(SHEET)).border_1()
+        .border_color(rgb(if !is_ok { CINNABAR } else if included { PINE } else { RULE }))
+        .rounded_md().p_3()
+        .child(preview_el)
+        .child(
+            div().flex_1().flex().flex_col().gap_1()
+                .child(muted_text(format!("{}  ·  PDF 第 {} 页", source_name, p.pdf_page_index + 1)))
+                .child(div().text_size(px(13.)).text_color(rgb(if is_ok { INK } else { CINNABAR })).child(p.summary_text.clone())),
+        )
+        .child(right_btn)
 }

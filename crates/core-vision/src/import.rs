@@ -109,18 +109,13 @@ fn warp_with_markers(src_rgb: &RgbImage, markers: &[(f64, f64); 4], src_w: u32) 
     Ok(warp_rgb_to_canonical(src_rgb, &h_dst_to_src, CANONICAL_W, CANONICAL_H))
 }
 
-fn analyze_one_page(
-    page: crate::raster::RenderedPage,
-    idx: usize,
-    map: &TemplateMap,
-    project_id: &str,
-    proj8: &str,
-) -> Result<PageOk, String> {
-    // 零拷贝接管原始 RGB，灰度图直接由 RGB 字节按 Rec.601 算出；每次只递增旋转 90°（纯像素置换，等价 180°/270°），
-    // 不再每轮从原图深拷贝 26MB RGB，也不再存两份 match。只有「页脚预期位置」解出合法 QR 的方向才认定真实正立。
+/// 阶段一：消费整页原始渲染缓冲，自动尝试 0/90/180/270° 转正直到页脚位置解出合法 QR，
+/// 返回 `(canonical 正立 RGB 图, QR 内项目前缀, page_id)`。原始整页 RGB/灰度缓冲离开作用域即全部释放。
+fn align_canonical_page(page: crate::raster::RenderedPage) -> Result<(RgbImage, String, String), String> {
+    // 零拷贝接管原始 RGB，灰度图直接由 RGB 字节按 Rec.601 算出；每次只递增旋转 90°（纯像素置换，等价 180°/270°）。
+    // 只有「页脚预期位置」解出合法 QR 的方向才认定真实正立。
     let mut gray = rgb_bytes_to_gray(page.width, page.height, &page.rgb);
     let mut rgb = page.into_rgb_image();
-    let mut aligned: Option<(RgbImage, String, String)> = None;
     for rot in 0..4 {
         if rot > 0 {
             gray = image::imageops::rotate90(&gray);
@@ -130,16 +125,37 @@ fn analyze_one_page(
         let Ok(canon_c) = warp_with_markers(&rgb, &markers, rgb.width()) else { continue };
         let cg = image::imageops::grayscale(&canon_c);
         if let Some((qp, pid)) = decode_footer_qr_payload(&cg) {
-            aligned = Some((canon_c, qp, pid));
-            break;
+            return Ok((canon_c, qp, pid));
         }
     }
+    Err("未能在页脚正立位置识别到字帖二维码：请确认整页完整扫描、页脚二维码清晰，或四角黑块未与其他墨迹粘连。".into())
+}
 
-    let Some((canon, qr_proj8, page_id)) = aligned else {
-        return Err("未能在页脚正立位置识别到字帖二维码：请确认整页完整扫描、页脚二维码清晰，或四角黑块未与其他墨迹粘连。".into());
-    };
-    drop(gray); // 进入切格前释放原始整页灰度与 RGB 大图
-    drop(rgb);
+/// 按字帖映射的固定格子几何内缩切格并用 R 通道提笔画，返回非空格切片与跳过的空白格数。
+fn slice_page_cells(canon: &RgbImage, entry: &core_model::TemplateEntry, preset: &core_template::Preset) -> (Vec<CellSlice>, usize) {
+    let mut cells = Vec::new();
+    let mut blank_skipped = 0usize;
+    for c in &entry.cells {
+        let Some(ch) = c.ch() else { continue };
+        let (x0, y0, side) = preset.inner_crop_canon_px(c.row, c.col);
+        let (ink_mask, ink_px) = extract_cell_ink(canon, x0, y0, side);
+        if ink_px < 24 {
+            blank_skipped += 1;
+            continue;
+        }
+        cells.push(CellSlice { ch, row: c.row, col: c.col, ink_mask });
+    }
+    (cells, blank_skipped)
+}
+
+fn analyze_one_page(
+    page: crate::raster::RenderedPage,
+    idx: usize,
+    map: &TemplateMap,
+    project_id: &str,
+    proj8: &str,
+) -> Result<PageOk, String> {
+    let (canon, qr_proj8, page_id) = align_canonical_page(page)?;
 
     if qr_proj8 != proj8 {
         return Err("这张纸属于另一个字体项目，已拦截以防串字。请打开对应的字体项目再导入。".into());
@@ -156,19 +172,8 @@ fn analyze_one_page(
     if entry.cols != preset.cols || entry.rows != preset.rows {
         return Err("字帖映射的行列数与预设版本不一致，无法安全切格。".into());
     }
-    
-    let mut cells = Vec::new();
-    let mut blank_skipped = 0usize;
-    for c in &entry.cells {
-        let Some(ch) = c.ch() else { continue };
-        let (x0, y0, side) = preset.inner_crop_canon_px(c.row, c.col);
-        let (ink_mask, ink_px) = extract_cell_ink(&canon, x0, y0, side);
-        if ink_px < 24 {
-            blank_skipped += 1;
-            continue;
-        }
-        cells.push(CellSlice { ch, row: c.row, col: c.col, ink_mask });
-    }
+
+    let (cells, blank_skipped) = slice_page_cells(&canon, entry, &preset);
 
     let thumb = image::imageops::thumbnail(&canon, 360, 510);
     let mut png = Cursor::new(Vec::new());
