@@ -102,7 +102,7 @@ impl StudioApp {
     pub fn start_photo_sheet_from_file(&mut self, path: std::path::PathBuf, preset_char: Option<char>, cx: &mut Context<Self>) {
         if self.busy { return; }
         if self.project.is_none() {
-            self.set_status("请先点左侧「起名字」创建或打开字体项目，再拍照补字。", true, cx);
+            self.set_status("还没有打开项目：请先点右上角「新建项目」创建，或点「打开项目」选择已有项目，再拍照补字。", true, cx);
             return;
         }
         let bytes = match std::fs::read(&path) {
@@ -127,7 +127,7 @@ impl StudioApp {
     ) {
         if self.busy { return; }
         if self.project.is_none() {
-            self.set_status("请先点左侧「起名字」创建或打开字体项目，再拍照补字。", true, cx);
+            self.set_status("还没有打开项目：请先点右上角「新建项目」创建，或点「打开项目」选择已有项目，再拍照补字。", true, cx);
             return;
         }
         // 若校样面板已打开（换照片 / 再粘贴一张），保留用户已经输入的字符
@@ -243,7 +243,7 @@ impl StudioApp {
     pub fn pick_photo_for_sheet(&mut self, preset_char: Option<char>, cx: &mut Context<Self>) {
         if self.busy { return; }
         if self.project.is_none() {
-            self.set_status("请先点左侧「起名字」创建或打开字体项目，再拍照补字。", true, cx);
+            self.set_status("还没有打开项目：请先点右上角「新建项目」创建，或点「打开项目」选择已有项目，再拍照补字。", true, cx);
             return;
         }
         let keep = preset_char.or_else(|| self.sheet_input_char(cx));

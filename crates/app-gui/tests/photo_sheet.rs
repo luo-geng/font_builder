@@ -72,7 +72,12 @@ async fn photo_sheet_preserves_old_candidates_and_keeps_dot_small(cx: &mut TestA
 
     // 1) 创建项目，进入「收手迹」页确认「拍照补一个字」入口存在
     on_window(&handle, cx, |window, app| {
-        view.update(app, |this, _| { this.save_dir = custom_root.clone(); });
+        view.update(app, |this, _| {
+            this.save_dir = custom_root.clone();
+            this.recent_store_path = tmp.path().join("recent_projects.json");
+        });
+        window.render_frame(app);
+        window.click("btn-top-new-project", app);
         window.render_frame(app);
         window.click("btn-create-small", app);
         window.render_frame(app);
@@ -174,7 +179,12 @@ async fn prompt_font_choice_persists_and_drives_template_pdf(cx: &mut TestAppCon
     let (handle, view, tmp) = open_studio(cx);
     let custom_root = tmp.path().join("projects");
     on_window(&handle, cx, |window, app| {
-        view.update(app, |this, _| { this.save_dir = custom_root.clone(); });
+        view.update(app, |this, _| {
+            this.save_dir = custom_root.clone();
+            this.recent_store_path = tmp.path().join("recent_projects.json");
+        });
+        window.render_frame(app);
+        window.click("btn-top-new-project", app);
         window.render_frame(app);
         window.click("btn-create-small", app);
         window.render_frame(app);
@@ -210,7 +220,12 @@ async fn prompt_font_choice_persists_and_drives_template_pdf(cx: &mut TestAppCon
 async fn commit_places_current_char_without_needing_prior_render(cx: &mut TestAppContext) {
     let (handle, view, tmp) = open_studio(cx);
     on_window(&handle, cx, |window, app| {
-        view.update(app, |this, _| { this.save_dir = tmp.path().to_path_buf(); });
+        view.update(app, |this, _| {
+            this.save_dir = tmp.path().to_path_buf();
+            this.recent_store_path = tmp.path().join("recent_projects.json");
+        });
+        window.render_frame(app);
+        window.click("btn-top-new-project", app);
         window.render_frame(app);
         window.click("btn-create-small", app);
     });

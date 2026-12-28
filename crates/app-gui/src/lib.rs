@@ -1,12 +1,14 @@
 use gpui_kit::prelude::*;
 use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
 mod actions;
 mod logic;
 mod page_import;
 mod page_library;
-mod page_name;
+mod page_print;
+mod project_manager;
 pub mod kerning_ui;
 mod lru;
 pub mod photo_sheet;
@@ -64,22 +66,52 @@ impl StudioApp {
             compact_btn("btn-export-font", "导出字体 (.ttf)", true)
         };
 
+        // 顶栏直接内联改当前项目名（「起名字」不占单独步骤页）：标签「中文/英文」+ 两个固定宽输入框 + 保存按钮。
+        // 宽度预算：左侧约 610px + 右侧约 330px（含「处理中…」）= 约 940px < 1060 最小窗口内宽 1020px，不用藏按钮。
+        let no_proj_busy = self.project.is_none() || self.busy;
+        let (zh_v, en_v) = (
+            self.rename_zh.read(cx).value().to_string(),
+            self.rename_en.read(cx).value().to_string(),
+        );
+        let dirty = match &self.project {
+            Some(p) => zh_v.trim() != p.meta.family_zh || en_v.trim() != p.meta.family_en,
+            None => false,
+        };
+        let save_disabled = no_proj_busy || !dirty || (zh_v.trim().is_empty() && en_v.trim().is_empty());
+
         div()
             .w_full().h(px(52.)).px(px(20.))
             .bg(rgb(SHEET)).border_b_1().border_color(rgb(RULE))
-            .flex().items_center().justify_between().gap_4()
+            .flex().items_center().justify_between().gap_3()
             .child(
-                div().flex_1().min_w(px(0.)).overflow_hidden().flex().items_center().gap_3()
+                div().flex_none().flex().items_center().gap_2()
                     .child(img(crate::render_img::app_icon_image()).flex_none().w(px(28.)).h(px(28.)))
                     .child(div().flex_none().text_size(px(18.)).text_color(rgb(PINE)).font_weight(FontWeight::SEMIBOLD).child("手写字体工坊"))
-                    .child(div().flex_none().w(px(1.)).h(px(16.)).bg(rgb(RULE)))
-                    .child(div().min_w(px(0.)).overflow_hidden().child(muted_text(self.step.hint()))),
+                    .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(4.)).bg(rgb(RULE)))
+                    .child(
+                        // GPUI 普通 div 不可聚焦，点页面空白不会自动让 Input 失焦；在输入组外套 on_mouse_down_out 显式释放焦点。
+                        // Capture 阶段触发：先释放名字框焦点，再让被点中的其他可聚焦输入框正常拿焦点（互不冲突）。
+                        div().flex().items_center().gap_2()
+                            .child(div().flex_none().text_size(px(12.)).text_color(rgb(MUTED)).child("中文"))
+                            .child(div().w(px(126.)).flex_none().child(Input::new(&self.rename_zh).id("input-rename-zh").disabled(no_proj_busy)))
+                            .child(div().flex_none().text_size(px(12.)).text_color(rgb(MUTED)).child("英文"))
+                            .child(div().w(px(134.)).flex_none().child(Input::new(&self.rename_en).id("input-rename-en").disabled(no_proj_busy)))
+                            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                                let zh_fh = this.rename_zh.read(cx).focus_handle(cx);
+                                let en_fh = this.rename_en.read(cx).focus_handle(cx);
+                                if zh_fh.is_focused(window) || en_fh.is_focused(window) {
+                                    window.blur(cx);
+                                }
+                            })),
+                    )
+                    .child(primary_btn("btn-save-project-names", "保存名称", save_disabled).compact().flex_none()
+                        .on_click(cx.listener(|this, _, window, cx| this.save_project_names(window, cx)))),
             )
             .child(
                 div().flex_none().flex().items_center().gap_2()
                     .when(self.busy, |this| this.child(div().text_size(px(12.)).text_color(rgb(PINE)).child("处理中…")))
                     .child(compact_btn("btn-top-open-project", "打开项目", self.busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.open_project_dialog(cx))))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_project_manager(cx))))
                     .child(compact_btn("btn-top-new-project", "新建项目", self.busy)
                         .on_click(cx.listener(|this, _, _, cx| this.open_new_project_form(cx))))
                     .child(export_btn),
@@ -123,13 +155,9 @@ impl StudioApp {
             .w(px(216.)).h_full().bg(rgb(SHEET)).border_r_1().border_color(rgb(RULE))
             .flex().flex_col().justify_between().p(px(14.))
             .child(
-                div().flex().flex_col().gap_4()
-                    .child(
-                        div().w_full().px(px(4.)).py(px(6.)).flex().flex_col()
-                            .child(div().text_size(px(14.)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM)
-                                .child(self.project.as_ref().map(|p| p.meta.family_zh.clone()).unwrap_or_else(|| "还没有打开项目".into()))),
-                    )
-                    .child(steps_col),
+                div().flex().flex_col().gap_3()
+                    .child(steps_col)
+                    .child(sidebar_steps(self.step.side_steps())),
             )
             .child(
                 div().pt_2().flex().flex_col().gap_2()
@@ -253,13 +281,17 @@ impl Render for StudioApp {
         }
         self.flush_pending_batch_slider_reset(window, cx);
         self.flush_pending_photo_open(window, cx);
+        self.flush_pending_rename_sync(window, cx);
+        self.flush_pending_chars_clear(window, cx);
+        if std::mem::take(&mut self.pending_name_save) {
+            self.save_project_names(window, cx);
+        }
 
         let top_bar = self.render_top_bar(cx);
         let status_bar = self.render_status_bar();
         let sidebar = self.render_sidebar(cx);
         let page: AnyElement = match self.step {
-            NavStep::Name => self.render_name_page(window, cx),
-            NavStep::Print => self.render_print_page(window, cx),
+                    NavStep::Print => self.render_print_page(window, cx),
             NavStep::Import => self.render_import_page(window, cx),
             NavStep::Library => self.render_library_page(window, cx),
         };
@@ -285,6 +317,12 @@ impl Render for StudioApp {
             root = root.child(el);
         }
         if let Some(el) = self.render_prompt_font_picker_overlay(cx) {
+            root = root.child(el);
+        }
+        if let Some(el) = self.render_new_project_modal(cx) {
+            root = root.child(el);
+        }
+        if let Some(el) = self.render_project_manager_overlay(cx) {
             root = root.child(el);
         }
 

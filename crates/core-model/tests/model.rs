@@ -322,3 +322,32 @@ fn locked_glyph_persists_and_is_hard_protected_from_adjustments() {
     assert_eq!(p.set_locked_batch(&['中'], false).unwrap(), 1);
     assert!(p.update_adjustment('中', None, Some(50), None, None).unwrap());
 }
+
+#[test]
+fn update_names_persists_ps_name_keeps_project_id_and_rejects_blank() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = new_project(tmp.path());
+    let pid_before = p.meta.project_id.clone();
+
+    let renamed = p.update_names("  阿林新字  ", "Alin New Script").unwrap();
+    assert_eq!(renamed.meta.family_zh, "阿林新字", "首尾空白应修剪");
+    assert_eq!(renamed.meta.family_en, "Alin New Script");
+    assert_eq!(renamed.meta.ps_name, "AlinNewScript-Regular");
+    assert_eq!(renamed.meta.project_id, pid_before, "改名不能改 project_id，否则已印字帖二维码认不出项目");
+
+    let on_disk = Project::open(&p.root).unwrap();
+    assert_eq!(on_disk.meta.family_zh, "阿林新字");
+    assert_eq!(on_disk.meta.ps_name, "AlinNewScript-Regular");
+    assert_eq!(on_disk.meta.project_id, pid_before);
+
+    // 单边留空用另一边补齐
+    let zh_only = on_disk.update_names("只写中文名", "").unwrap();
+    assert_eq!(zh_only.meta.family_zh, "只写中文名");
+    assert_eq!(zh_only.meta.family_en, "只写中文名");
+    // 英文留空时中文若含非 ASCII，ps_name 走 sanitize 兜底而不是空串或含非法字符
+    assert!(!zh_only.meta.ps_name.is_empty() && !zh_only.meta.ps_name.contains(' '));
+
+    // 两边全空拒绝且不写盘
+    assert!(zh_only.update_names("  ", " ").is_err());
+    assert_eq!(Project::open(&p.root).unwrap().meta.family_zh, "只写中文名");
+}

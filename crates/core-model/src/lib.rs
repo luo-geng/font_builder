@@ -2,12 +2,16 @@
 //! 纯 Rust，不依赖 GUI 或图像算法，供核心管线、测试与 GUI 共用。
 
 mod project;
+mod recent;
 mod storage;
 mod timefmt;
 mod types;
 pub mod kerning;
 
 pub use kerning::{KERNING_MAX, KERNING_MIN, KerningData, kerning_key, parse_kerning_key};
+pub use recent::{
+    RecentProject, load_recent, remove_project_folder, remove_recent, save_recent, upsert_recent,
+};
 
 pub use project::{ImportItem, MergeStats, Project, sanitize_ps_name};
 pub use storage::{atomic_write, atomic_write_json, read_json};

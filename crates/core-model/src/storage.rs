@@ -13,7 +13,7 @@ fn tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn bak_path(path: &Path) -> PathBuf {
+pub(crate) fn bak_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".bak");
     path.with_file_name(name)
@@ -40,7 +40,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
-pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+pub fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
     atomic_write(path, &bytes)

@@ -30,7 +30,12 @@ async fn kerning_panel_persists_manual_and_keeps_it_across_auto_regen(cx: &mut T
 
     // 建项目并塞入两个简单字形 T / o（SVG 轮廓可正常矢量化回读）
     on_window(&handle, cx, |window, app| {
-        view.update(app, |this, _| { this.save_dir = tmp.path().to_path_buf(); });
+        view.update(app, |this, _| {
+            this.save_dir = tmp.path().to_path_buf();
+            this.recent_store_path = tmp.path().join("recent_projects.json");
+        });
+        window.render_frame(app);
+        window.click("btn-top-new-project", app);
         window.render_frame(app);
         window.click("btn-create-small", app);
         window.render_frame(app);

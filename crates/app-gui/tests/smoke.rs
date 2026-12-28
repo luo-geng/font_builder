@@ -29,11 +29,15 @@ fn navigation_buttons_switch_steps(cx: &mut TestAppContext) {
         window.render_frame(app);
         window.draw(app).clear(app);
     });
+    // 「起名字」已收进顶栏内联输入框，左栏只保留三步制字流程
+    on_window(&handle, cx, |window, _app| {
+        assert!(window.try_find("nav-起名字").is_none(), "左栏不应再有起名字步骤按钮");
+        assert!(window.try_find("input-rename-zh").is_some(), "顶栏应始终有中文名输入框");
+    });
     for (id, expected) in [
         ("nav-印字帖", Step::Print),
         ("nav-收手迹", Step::Import),
         ("nav-看字导出", Step::Library),
-        ("nav-起名字", Step::Name),
     ] {
         on_window(&handle, cx, |window, app| {
             window.click(id, app);

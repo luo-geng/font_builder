@@ -37,8 +37,20 @@ pub struct StudioApp {
     pub glyphs_rev: u64,
 
     pub step: Step,
-    /// 已打开项目时用户主动切到「新建项目」表单（不丢失当前 project，可取消返回）。
-    pub show_new_project_form: bool,
+    /// 顶栏「新建项目」弹出的模态框开关（全应用唯一新建入口；「起名字」页不再内嵌新建表单）。
+    pub show_new_project_modal: bool,
+    /// 新建模态框内的错误提示（模态背板会遮住全局底部状态条，创建失败原因必须在模态框内直接显示）。
+    pub new_project_notice: Option<String>,
+    /// 顶栏「打开项目」弹出的项目管理面板（最近项目登记簿：多选批量移除记录 / 确认后彻底删除 / 单窗口切换打开）。
+    pub show_project_manager: bool,
+    pub pm_confirm_delete: bool,
+    pub pm_checked: BTreeSet<PathBuf>,
+    pub pm_notice: Option<(String, bool)>,
+    /// 最近项目列表是否已从 `recent_store_path` 读过盘：未读盘时禁止直接拿空内存表覆盖磁盘文件。
+    pub recent_loaded: bool,
+    pub recent_projects: Vec<core_model::RecentProject>,
+    /// 最近项目列表文件路径（默认系统配置目录，测试必须改指临时目录，严禁写真实 HOME）。
+    pub recent_store_path: PathBuf,
     pub preset_id: String,
     pub policy: ConflictPolicy,
     pub filter: Filter,
@@ -74,7 +86,8 @@ pub struct StudioApp {
     pub import_batches: Vec<PendingBatch>,
 
     /// 各滚动区共享的句柄：同时喂给滚动容器（track_scroll）和常驻滚动条（vertical_scrollbar）。
-    pub name_left_scroll: ScrollHandle,
+    pub pm_list_scroll: ScrollHandle,
+    pub pm_delete_scroll: ScrollHandle,
     pub print_left_scroll: ScrollHandle,
     pub print_right_scroll: ScrollHandle,
     pub import_list_scroll: ScrollHandle,
@@ -90,6 +103,16 @@ pub struct StudioApp {
 
     pub name_zh: Entity<InputState>,
     pub name_en: Entity<InputState>,
+    /// 切换/打开项目后把「印字帖」字框清回默认空（`set_value` 需要 `Window`，在下次 render 执行）。
+    pub(crate) pending_chars_clear: bool,
+    /// 「起名字」页修改当前项目名字的独立输入缓冲：刻意不与新建表单的 `name_zh/name_en` 共用，
+    /// 避免改了当前项目名后，下次新建项目被预填成旧项目的名字。
+    pub rename_zh: Entity<InputState>,
+    pub rename_en: Entity<InputState>,
+    /// 打开/新建项目后需要 `Window` 才能把名称写进 `rename_*` 输入框，挂起在下次 render 开头执行。
+    pub(crate) pending_rename_sync: Option<(String, String)>,
+    /// 顶栏改名输入框按了回车（订阅回调没有 `Window`），在下次 render 开头执行保存。
+    pub(crate) pending_name_save: bool,
     pub chars_input: Entity<TextareaState>,
     pub phrase_input: Entity<InputState>,
 
@@ -143,8 +166,9 @@ impl StudioApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name_zh = cx.new(|cx| InputState::new(window, cx).placeholder("例如：阿林的日常手写").default_value("我的手写字"));
         let name_en = cx.new(|cx| InputState::new(window, cx).placeholder("例如：Alin Handwriting").default_value("My Handwriting"));
-        let starter: String = starter_chars().into_iter().collect();
-        let chars_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("粘贴或输入想写的字（自动去重，空格无需手写）").default_value(starter).rows(4));
+        let rename_zh = cx.new(|cx| InputState::new(window, cx).placeholder("中文名"));
+        let rename_en = cx.new(|cx| InputState::new(window, cx).placeholder("英文名"));
+        let chars_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("在这里打字或粘贴要写的字，或点下方「快捷加字」添加（自动去重，空格不用写）").default_value("").rows(4));
         let phrase_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入一句话试试你的笔迹……").default_value("山河故人，来日方长。"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜字：输入字或 U+XXXX"));
         let kerning_left_input = cx.new(|cx| InputState::new(window, cx).placeholder("左字").default_value("T"));
@@ -164,6 +188,15 @@ impl StudioApp {
         // 中英文名变化时刷新新建面板上的「保存位置」路径预览；其余输入框变化只触发界面重绘
         for input in [&phrase_input, &name_zh, &name_en, &kerning_left_input, &kerning_right_input] {
             subscriptions.push(cx.subscribe(input, |_this: &mut Self, _e, _ev: &InputEvent, cx| cx.notify()));
+        }
+        // 顶栏内联改名框：输入刷新「保存名称」按钮可用态；按回车置标志在 render 里执行保存（订阅无 Window）
+        for input in [&rename_zh, &rename_en] {
+            subscriptions.push(cx.subscribe(input, |this: &mut Self, _e, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.pending_name_save = true;
+                }
+                cx.notify();
+            }));
         }
 
         for s in [&s_offx, &s_offy] {
@@ -209,8 +242,16 @@ impl StudioApp {
             project: None,
             glyphs: BTreeMap::new(),
             glyphs_rev: 0,
-            step: Step::Name,
-            show_new_project_form: false,
+            step: Step::Print,
+            show_new_project_modal: false,
+            new_project_notice: None,
+            show_project_manager: false,
+            pm_confirm_delete: false,
+            pm_checked: BTreeSet::new(),
+            pm_notice: None,
+            recent_loaded: false,
+            recent_projects: Vec::new(),
+            recent_store_path: crate::logic::default_recent_store_path(),
             preset_id: core_template::PEN_A4_ID.to_string(),
             policy: ConflictPolicy::KeepAsCandidate,
             filter: Filter::All,
@@ -233,7 +274,8 @@ impl StudioApp {
             show_help_overlay: false,
             save_dir: crate::logic::default_projects_root(),
             import_batches: Vec::new(),
-            name_left_scroll: ScrollHandle::default(),
+            pm_list_scroll: ScrollHandle::default(),
+            pm_delete_scroll: ScrollHandle::default(),
             print_left_scroll: ScrollHandle::default(),
             print_right_scroll: ScrollHandle::default(),
             import_list_scroll: ScrollHandle::default(),
@@ -242,7 +284,7 @@ impl StudioApp {
             kern_pair_scroll: ScrollHandle::default(),
             kerning: core_model::KerningData::default(), kerning_rev: 0, show_kerning_panel: false,
             kerning_left_input, kerning_right_input,
-            name_zh, name_en, chars_input, phrase_input,
+            name_zh, name_en, pending_chars_clear: false, rename_zh, rename_en, pending_rename_sync: None, pending_name_save: false, chars_input, phrase_input,
             s_scale, s_offx, s_offy,
             live_adjust: None,
             pending_slider_sync: None,
@@ -292,6 +334,7 @@ impl StudioApp {
     /// 挂载一个已打开/新建的项目对象并清空项目级会话状态（各入口特有的 UI 覆盖层清理由调用方补充）。
     fn attach_project(&mut self, p: Project) -> Result<(), String> {
         self.kerning = p.load_kerning()?;
+        let rename_init = (p.meta.family_zh.clone(), p.meta.family_en.clone());
         self.project = Some(Arc::new(p));
         self.import_batches.clear();
         self.selected_chars.clear();
@@ -299,17 +342,35 @@ impl StudioApp {
         self.selected_batch = None;
         self.kerning_rev += 1;
         self.show_kerning_panel = false;
-        self.show_new_project_form = false;
+        self.show_new_project_modal = false;
+        self.new_project_notice = None;
+        self.show_project_manager = false;
+        self.pm_confirm_delete = false;
+        self.pm_checked.clear();
+        self.pm_notice = None;
+        self.live_adjust = None;
+        self.pending_rename_sync = Some(rename_init);
+        self.pending_chars_clear = true;
         self.refresh_from_project();
         Ok(())
     }
 
-    /// 打开「新建项目」表单（顶栏与项目信息页共用）：保留当前已打开项目，允许用户取消返回。
+    /// 在 `render` 拿到 `Window` 时把当前项目的中英文名称同步进顶栏的改名输入框。
+    pub fn flush_pending_rename_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((zh, en)) = self.pending_rename_sync.take() {
+            self.rename_zh.update(cx, |s, cx| s.set_value(zh, window, cx));
+            self.rename_en.update(cx, |s, cx| s.set_value(en, window, cx));
+        }
+    }
+
+    /// 顶栏「新建项目」唯一入口：打开新建模态框（保留当前 `step` 与项目，取消后原地返回）。
     pub fn open_new_project_form(&mut self, cx: &mut Context<Self>) {
         if self.busy { return; }
         self.persist_live_adjust(cx);
-        self.show_new_project_form = true;
-        self.step = Step::Name;
+        self.show_new_project_modal = true;
+        self.new_project_notice = None;
+        self.show_project_manager = false;
+        self.pm_confirm_delete = false;
         cx.notify();
     }
 
@@ -317,6 +378,8 @@ impl StudioApp {
         if self.busy {
             return Err("后台任务正在处理中，请等当前任务完成后再打开其他项目。".into());
         }
+        // 切换前先把旧项目上还没松手落盘的滑块微调写回旧项目，绝不能在 attach 新表后再写（会写进新项目或丢失）。
+        self.persist_live_adjust(cx);
         let mut p = Project::open(dir)?;
         // 老工程一次性把基线/字宽中心缩放参数等价换算为绕墨迹中心模型（保持现有视觉大小位置不变）
         core_font::migrate_center_adjust_model(&mut p)?;
@@ -346,14 +409,23 @@ impl StudioApp {
         self.set_chars_text(text, window, cx);
         self.preset_id = core_template::PEN_A4_ID.to_string();
         self.step = Step::Print;
-        self.status = Some(("项目已建好。确认右侧字帖纸样后，点「生成字帖 PDF」打印出来。".into(), false));
+        self.status = Some(("项目已建好。在左侧打字或点「快捷加字」挑要写的字放进框里，再点右侧「生成字帖 PDF」。".into(), false));
         cx.notify();
         Ok(())
     }
 
-    pub fn set_chars_text(&self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_chars_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        // 显式设置文本时取消挂起的清空，防下一帧 render 把刚设置的内容清掉
+        self.pending_chars_clear = false;
         self.chars_input.update(cx, |s, cx| s.set_value(text, window, cx));
     }
+
+    pub fn flush_pending_chars_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.pending_chars_clear) {
+            self.chars_input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
 
     /// 快捷加字：从候选字池里挑未与输入框重复、也未在本地字库写过的新字追加进输入框。
     /// 字池传完整字表（如 3500 字），limit 控制本次最多新加多少个（如 100 / 300），保证连续点击每次都往后加新字。

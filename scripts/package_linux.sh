@@ -122,6 +122,7 @@ fi
 cp -r usr/share/doc/$NAME/. %{buildroot}/usr/share/doc/$NAME/
 
 %files
+# 注意：doc 写整个目录 /usr/share/doc/$NAME 而非逐个写死文件名——LICENSES/ 下增删第三方许可文件时不会报 unpackaged file
 /usr/bin/$NAME
 /usr/share/applications/$NAME.desktop
 /usr/share/icons/hicolor/scalable/apps/$NAME.svg

@@ -367,6 +367,8 @@ pub fn build_template_pdf_bytes(
         pdf_pages.push(PdfPage::new(Mm(A4_W_MM as f32), Mm(A4_H_MM as f32), ops));
     }
 
+    // subset_fonts=false：页脚只有内置 Helvetica，提示字一律用轮廓画矢量多边形（不嵌外部字体子集——子集字体在 Poppler/MuPDF 实测不兼容）；
+    // image_optimization=None：禁止保存时对图像重采样/压缩改动像素几何，保证 A4 毫米几何与四角定位块不被缩放变形。
     let opts = PdfSaveOptions { optimize: true, subset_fonts: false, secure: true, image_optimization: None };
     Ok(doc.with_pages(pdf_pages).save(&opts, &mut Vec::new()))
 }

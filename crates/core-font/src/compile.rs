@@ -152,6 +152,10 @@ impl GlyphStats {
 }
 
 /// 单个输入字形的二次曲线化与 glyf 字形构造，返回 (字形, 点数, 轮廓数)。
+/// 坐标约定：`g.outline` 来自 `svg_to_bez`，读盘时已按 `baseline - y` 从 SVG（Y 向下、基线默认 850）翻成
+/// em 坐标（Y 向上、基线 y=0、字身约 +850），因此这里**直接**交给 TrueType 不能再翻转一次（翻了字就倒立）。
+/// 相邻二次控制点之间的隐含 on-curve 中点与 on-curve 标志由 `write-fonts` 的 `SimpleGlyph::from_bezpath` 生成；
+/// 外轮廓与内孔绕行方向相反，按非零环绕规则 `o`/`口`/`日` 的字腔保持空心。
 fn build_glyph_outline(g: &GlyphInput) -> Result<(Glyph, usize, usize), FontError> {
     let Some(bez) = &g.outline else { return Ok((Glyph::Empty, 0, 0)) };
     if bez.elements().is_empty() { return Ok((Glyph::Empty, 0, 0)); }

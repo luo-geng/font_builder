@@ -64,13 +64,29 @@ impl StudioApp {
         let filtered = self.filtered_library(cx);
         let grid = self.render_glyph_grid(filtered, cols, cx);
         let typing_bar = self.render_typing_bar(window, cx);
+        let has_written_any = self.glyphs.values().any(|e| e.active_candidate().is_some());
         let left_col = div()
             .flex_1().min_w(px(0.)).flex().flex_col().gap_2().min_h(px(0.))
-            .child(filter_bar)
-            .child(batch_bar)
+            .when(self.project.is_some() && !has_written_any, |d| {
+                d.child(
+                    div().w_full().flex_none().bg(rgb(SOFT_PINE_BG)).rounded_md().px_3().py_2()
+                        .flex().flex_wrap().items_center().justify_between().gap_2()
+                        .child(div().text_size(px(12.)).text_color(rgb(INK)).child("还没写过字（浅灰「缺」字）："))
+                        .child(
+                            div().flex().items_center().gap_2()
+                                .child(compact_btn("btn-lib-empty-go-print", "去印字帖", self.busy).flex_none()
+                                    .on_click(cx.listener(|this, _, _, cx| { this.step = Step::Print; cx.notify(); })))
+                                .child(compact_btn("btn-lib-empty-go-import", "去收手迹", self.busy).flex_none()
+                                    .on_click(cx.listener(|this, _, _, cx| { this.step = Step::Import; cx.notify(); }))),
+                        ),
+                )
+            })
+            // 固定高度条一律 flex_none，绝不被纵向 flex 压缩变形；弹性空间全留给中间字格网格
+            .child(filter_bar.flex_none())
+            .child(batch_bar.flex_none())
             .child(selection_bar)
             .child(grid)
-            .child(typing_bar);
+            .child(typing_bar.flex_none());
 
         div().size_full().flex().gap_4().p(px(16.)).overflow_hidden()
             .child(left_col)
@@ -90,7 +106,7 @@ impl StudioApp {
             div().text_size(px(12.)).text_color(rgb(PINE)).font_weight(FontWeight::MEDIUM).child(text).into_any_element()
         };
         div()
-            .w_full().bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().px_3().py_2()
+            .w_full().flex_none().bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().px_3().py_2()
             .flex().flex_wrap().items_center().justify_between().gap_2()
             .child(
                 div().flex().items_center().gap_2()
@@ -245,12 +261,20 @@ impl StudioApp {
         let weak = cx.weak_entity();
 
         let grid: AnyElement = if self.project.is_none() {
-            paper_panel().child(body_text("还没有打开项目。点左侧「起名字」新建或打开项目。")).into_any_element()
+            paper_panel().flex().flex_col().gap_2()
+                .child(body_text("还没有打开项目"))
+                .child(muted_text("点右上角「新建项目」创建一个，或点「打开项目」从项目列表里挑一个。打开后这里会显示全套分类字库。"))
+                .into_any_element()
         } else if row_count == 0 {
-            paper_panel().flex().flex_col().items_center().justify_center().h(px(220.)).gap_3()
-                .child(body_text("这一类里暂时没有格子。"))
-                .child(outline_btn("btn-lib-go-print", "去印字帖或生成补字帖", false)
-                    .on_click(cx.listener(|this, _, _, cx| { this.step = Step::Print; cx.notify(); })))
+            paper_panel().flex().flex_col().justify_center().h(px(220.)).gap_2()
+                .child(body_text("当前筛选或搜索下没有匹配的字格"))
+                .child(muted_text("如果正在搜索，点上方「清除」；或把分类切回「全部」、时间批次切回「全部时间」，就能看到所有字格。"))
+                .child(
+                    div().flex().pt_1().child(
+                        outline_btn("btn-lib-go-print", "去印字帖加字", false)
+                            .on_click(cx.listener(|this, _, _, cx| { this.step = Step::Print; cx.notify(); })),
+                    ),
+                )
                 .into_any_element()
         } else {
             div()
@@ -425,8 +449,8 @@ impl StudioApp {
                     .child(
                         div().w(px(158.)).flex_none().flex().flex_col().items_end().gap_2()
                             .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(missing_label))
-                            .child(primary_btn("btn-make-patch", "一键生成缺字补字", missing.is_empty() || self.busy || self.project.is_none())
-                                .on_click(cx.listener(|this, _, _, cx| this.make_patch_from_phrase(cx)))),
+                            .child(primary_btn("btn-make-patch", "一键加入印字帖", missing.is_empty() || self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| this.add_missing_to_print_input(window, cx)))),
                     ),
             )
             .when(self.show_kerning_panel, |d| d.child(self.render_kerning_section(cx)));

@@ -8,25 +8,25 @@ use core_font::{FontMetricsInput, GlyphInput, collect_project_glyphs, compile_tt
 use core_model::{GlyphEntry, Project, codepoint_key};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step { Name, Print, Import, Library }
+pub enum Step { Print, Import, Library }
 
 impl Step {
-    pub const ALL: [Step; 4] = [Step::Name, Step::Print, Step::Import, Step::Library];
+    pub const ALL: [Step; 3] = [Step::Print, Step::Import, Step::Library];
     pub fn label(self) -> &'static str {
-        match self { Step::Name => "起名字", Step::Print => "印字帖", Step::Import => "收手迹", Step::Library => "看字导出" }
+        match self { Step::Print => "印字帖", Step::Import => "收手迹", Step::Library => "看字导出" }
     }
-    pub fn hint(self) -> &'static str {
+
+    /// 左侧栏「这一步怎么做」的 3 条超短动作提示：每条控制在约 13 个汉字宽以内，
+    /// 保证 216px 窄侧栏（内宽约 170px）下每条只占一行，3 行整齐不折行。
+    pub fn side_steps(self) -> [&'static str; 3] {
         match self {
-            Step::Name => "给字体起个名字，或新建、打开项目",
-            Step::Print => "挑选想写的字印成练习纸，在纸上手写后扫描回来",
-            Step::Import => "导入写好的扫描件核对编号，把笔迹收进字库",
-            Step::Library => "调整笔迹大小与位置，打字预览并导出字体",
+            Step::Print => ["左边选好要写的字", "点右侧「生成字帖 PDF」", "写完去「收手迹」"],
+            Step::Import => ["扫描 PDF 拖进来", "核对每页预览", "点右下「收进字库」"],
+            Step::Library => ["勾选字格右侧调整", "下方打字试试效果", "右上角导出字体"],
         }
     }
 }
 
-/// 「看字导出」时间批次主键：同一来源文件（扫描 PDF 或单张照片）在同一次合并入库的 UTC 时间戳。
-/// 不只用 imported_at：同秒连导两个小 PDF 时也能按来源文件区分；不只用 sha：重印同一文件再导也能分成两批。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BatchKey {
     pub source_sha: String,
@@ -211,6 +211,16 @@ pub fn default_projects_root() -> PathBuf {
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("手写字体工坊")
+}
+
+/// 最近项目列表默认存放在系统应用配置目录（macOS `~/Library/Application Support/…`、Windows `%APPDATA%\…`、
+/// Linux `~/.config/…`）下的「手写字体工坊/recent_projects.json」：与项目文件夹解耦，删记录不动项目，备份项目也不用带它。
+pub fn default_recent_store_path() -> PathBuf {
+    let base = dirs::config_dir()
+        .or_else(dirs::data_local_dir)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("手写字体工坊").join("recent_projects.json")
 }
 
 /// 计算新项目目录：<save_dir>/<安全名称>；若已有 project.json 则自动追加 -2、-3。
@@ -477,4 +487,6 @@ mod search_tests {
         assert_eq!(parse_search_chars("   "), Vec::<char>::new());
         assert_eq!(parse_search_chars("U+ZZZZ 中"), vec!['中'], "非法码点 token 不产出乱字，后续正常字仍保留");
     }
+
+
 }

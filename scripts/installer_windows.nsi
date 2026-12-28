@@ -1,5 +1,8 @@
 ﻿Unicode true
 
+; 编码铁律：UTF-8 with BOM（配 Unicode true），否则 NSIS 按本地代码页读中文路径/字符串乱码。
+; 其他坑位：SetRegView 64 只能写在 Section/Function 内（放全局会直接报错），卸载段同样要写；
+; File /oname=xxx 必须带等号；打包脚本经 /DBIN_FILE=绝对路径 传入二进制（下方 !ifndef 默认值仅本地单跑兜底）。
 !include "MUI2.nsh"
 
 !define APP_NAME "手写字体工坊"

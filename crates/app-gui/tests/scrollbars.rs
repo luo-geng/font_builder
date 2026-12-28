@@ -37,7 +37,7 @@ fn assert_overflowing<H: ScrollbarHandle>(handle: &H, label: &str) {
 
 #[gpui_kit::test]
 fn overflowing_areas_show_persistent_scrollbars_and_track_wheel(cx: &mut TestAppContext) {
-    // 偏矮的测试窗口确保各左右栏稳定纵向溢出（起名字表单实测约 480px 高）。
+    // 偏矮的测试窗口确保各左右栏稳定纵向溢出。
     let (handle, view) = open_studio(cx, 1060.0, 420.0);
     cx.update(|app| {
         assert_eq!(Theme::global(app).scrollbar_mode, ScrollbarMode::Always, "滚动条应为 Always 常驻模式");
@@ -45,11 +45,40 @@ fn overflowing_areas_show_persistent_scrollbars_and_track_wheel(cx: &mut TestApp
     let tmp = tempfile::tempdir().unwrap();
     let proj_dir = tmp.path().join("proj");
 
-    // 1. 起名字页左栏（新建表单）
+    // 1. 测「打开项目」多项目列表在条目多时必须溢出且滚轮能滚动（起名字页已收进顶栏，不再有 name_left_scroll）。
     on_window(&handle, cx, |window, app| {
         window.render_frame(app);
         window.draw(app).clear(app);
-        assert_overflowing(&view.read(app).name_left_scroll, "name-left-scroll");
+        view.update(app, |this, cx| {
+            this.recent_store_path = tmp.path().join("recent_projects.json");
+            this.open_project_manager(cx);
+            for i in 0..20u32 {
+                let dir = tmp.path().join(format!("proj-{i}"));
+                core_model::Project::create(&dir, format!("测试项目{i}"), "TestFont", "TestFont").unwrap();
+                this.add_project_folders(vec![dir], cx);
+            }
+            this.pm_notice = None;
+            cx.notify();
+        });
+        window.render_frame(app);
+        window.draw(app).clear(app);
+        assert_overflowing(&view.read(app).pm_list_scroll, "pm-list-scroll");
+        let pm_before = view.read(app).pm_list_scroll.offset();
+        let pm_bounds = view.read(app).pm_list_scroll.bounds();
+        window.dispatch_event(
+            ScrollEvent {
+                position: pm_bounds.origin + point(pm_bounds.size.width / 2., px(40.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-180.))),
+                modifiers: window.modifiers(),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            app,
+        );
+        window.render_frame(app);
+        window.draw(app).clear(app);
+        assert_ne!(view.read(app).pm_list_scroll.offset(), pm_before, "滚轮滚动后 pm_list_scroll 未移动");
+        view.update(app, |this, cx| this.close_project_manager(cx));
 
         view.update(app, |this, cx| {
             this.save_dir = tmp.path().to_path_buf();

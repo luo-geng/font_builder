@@ -148,7 +148,7 @@ fn main() {
 
             let _handle = gpui_kit::open_window(options, cx, move |window, cx| {
                 let v = cx.new(|cx| {
-                    let s = StudioApp::new(window, cx);
+                    let mut s = StudioApp::new(window, cx);
                     s.name_zh.update(cx, |st, cx| st.set_value("阿林的日常手写", window, cx));
                     s.name_en.update(cx, |st, cx| st.set_value("Alin Daily Hand", window, cx));
                     s.set_chars_text("山河故人日月星辰春夏秋冬风雨花鸟山川河流上中下大小人手足心口目耳".to_string(), window, cx);

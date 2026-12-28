@@ -137,10 +137,10 @@ fn main() {
                 app.new(|cx| {
                     let mut s = StudioApp::new(window, cx);
                     match mode.as_str() {
-                        "name_new" => { s.step = Step::Name; }
+                        "name_new" => { s.step = Step::Print; }
                         "name_open" => {
                             s.open_project_at(&dir, cx).unwrap();
-                            s.step = Step::Name;
+                            s.step = Step::Print;
                         }
                         "name_from_open" => {
                             s.open_project_at(&dir, cx).unwrap();

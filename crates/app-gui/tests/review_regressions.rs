@@ -29,7 +29,12 @@ fn open_project_studio(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<S
     });
     let view = holder.unwrap();
     on_window(&handle, cx, |window, app| {
-        view.update(app, |this, _| { this.save_dir = tmp.path().join("projects"); });
+        view.update(app, |this, _| {
+            this.save_dir = tmp.path().join("projects");
+            this.recent_store_path = tmp.path().join("recent_projects.json");
+        });
+        window.render_frame(app);
+        window.click("btn-top-new-project", app);
         window.render_frame(app);
         window.click("btn-create-small", app);
         window.render_frame(app);

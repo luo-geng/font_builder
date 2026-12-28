@@ -92,6 +92,8 @@ pub fn standardize_adjustment(ch: char, base_bez: &BezPath) -> Option<(u16, i16,
 
 /// 老工程一次性迁移到「绕中心缩放」模型：对每个 `scale != 1` 的条目按旧仿射等价反解新 `ox/oy`
 /// （新 `(scale, ox, oy)` 作用在基准轮廓上的结果与旧参数视觉逐点相同，误差仅 i16 四舍五入 <0.5 单位）。
+/// 反解公式（旧模型绕 `adv/2` 缩放：`x' = s(x - adv/2) + adv/2 + ox_old`，新模型 `x' = s(x - bx) + bx + ox_new` 令两式恒等）：
+/// `ox_new = ox_old + (1-s)·(adv/2 - bx)`，`oy_new = oy_old + (s-1)·by`。
 /// 用 `project.json` 的 `adjust_center_model` 布尔标记保证只跑一次，迁移全程忽略锁定拦截（坐标系变换不改外观）。
 pub fn migrate_center_adjust_model(p: &mut core_model::Project) -> Result<(), String> {
     if p.meta.adjust_center_model { return Ok(()); }

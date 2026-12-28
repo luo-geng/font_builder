@@ -22,11 +22,11 @@ impl StudioApp {
         let (total_ok, total_bad, includable) = import_page_counts(&self.import_batches);
 
         let top = div()
-            .flex().items_center().justify_between().w_full()
+            .flex().items_center().justify_between().w_full().flex_none()
             .child(
                 div().flex().flex_col().gap_1()
-                    .child(page_title("收手迹：扫描 PDF 或拍照补字"))
-                    .child(muted_text("整页字帖拖 PDF 自动按编号对字；临时只写了一个字，拍张照片填上字符就能直接补。")),
+                    .child(page_title("收手迹：把笔迹收进字库"))
+                    .child(muted_text("把纸上写好的笔迹变成字库里可打字的手写字。整页扫描最省事，临时漏写一两个字就用拍照补。")),
             )
             .child(
                 div().flex().flex_wrap().gap_2().justify_end()
@@ -38,7 +38,7 @@ impl StudioApp {
                         .on_click(cx.listener(|this, _, _, cx| this.pick_import_files(cx)))),
             );
 
-        let mut body = div().id("import-drop-area").flex_1().overflow_hidden().flex().flex_col().gap_3()
+        let mut body = div().id("import-drop-area").flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().gap_3()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
                 this.start_import_paths(paths.paths().to_vec(), cx);
             }));
@@ -46,15 +46,31 @@ impl StudioApp {
         if self.import_batches.is_empty() {
             body = body.child(
                 div()
-                    .w_full().h(px(250.))
+                    .w_full().flex_1().min_h(px(215.))
                     .bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md()
-                    .flex().flex_col().items_center().justify_center().gap_3()
-                    .child(div().text_size(px(18.)).text_color(rgb(PINE)).child("把扫描好的 PDF 拖到这里（单字照片也可以直接拖进来）"))
-                    .child(muted_text("整页字帖点右上角「选择扫描 PDF」；临时写一个字就点「拍照补一个字」，输入字符 + 照片即可。"))
-                    .child(muted_text("小贴士：整页扫描别裁四角黑块 · 300 DPI 左右 · 灰度或彩色模式扫描。")),
+                    .px(px(28.)).py(px(20.))
+                    .flex().flex_col().justify_center().gap_3()
+                    .child(div().text_size(px(18.)).text_color(rgb(PINE)).font_weight(FontWeight::MEDIUM)
+                        .child("把写好的字帖 PDF 拖进这块区域，或点下面按钮选文件"))
+                    .child(
+                        div().flex().flex_col().gap_1()
+                            .child(body_text("1. 怎么扫：300–600 DPI，选彩色或灰度（别开 1-bit 黑白二值），纸的四角黑块别裁掉。"))
+                            .child(body_text("2. 怎么收：拖进来后核对下方每张预览，点右下角「收进字库」就会收进去并跳到「看字导出」。"))
+                            .child(muted_text("不想整页扫：临时写的一个字拍成 JPG/PNG 照片，直接拖照片进来或点「拍照补一个字」就行。")),
+                    )
+                    .child(
+                        div().flex().flex_wrap().items_center().gap_2().pt_1()
+                            .child(primary_btn("btn-import-empty-pick", "选择扫描 PDF", self.busy || self.project.is_none()).flex_none()
+                                .on_click(cx.listener(|this, _, _, cx| this.pick_import_files(cx))))
+                            .child(outline_btn("btn-import-empty-photo", "拍照补一个字", self.busy || self.project.is_none()).flex_none()
+                                .on_click(cx.listener(|this, _, _, cx| this.pick_photo_for_sheet(None, cx)))),
+                    )
+                    .when(self.project.is_none(), |d| {
+                        d.child(muted_text("还没有打开项目，上面按钮暂时点不了：先点右上角「新建项目」或「打开项目」打开项目。"))
+                    }),
             );
         } else {
-            let summary = format!("一共读到 {} 页：{} 页可以入库，{} 页需要你确认。", total_ok + total_bad, total_ok, total_bad);
+            let summary = format!("一共读到 {} 页：{} 页可以入库，{} 页需要你确认。核对后点右下角「收进字库」。", total_ok + total_bad, total_ok, total_bad);
             let mut list = div().id("import-page-list").flex_1().overflow_y_scroll().track_scroll(&self.import_list_scroll).vertical_scrollbar(&self.import_list_scroll).pr(px(12.)).flex().flex_col().gap_2();
 
             for (bi, batch) in self.import_batches.iter().enumerate() {
@@ -64,7 +80,7 @@ impl StudioApp {
             }
 
             body = body
-                .child(div().w_full().bg(rgb(SOFT_PINE_BG)).rounded_sm().p_3().child(body_text(summary)))
+                .child(div().w_full().flex_none().bg(rgb(SOFT_PINE_BG)).rounded_sm().p_3().child(body_text(summary)))
                 .child(list);
         }
 
@@ -75,16 +91,30 @@ impl StudioApp {
         let skip_btn = toggle_btn("policy-skip", "这次重复的不要", false, self.policy == ConflictPolicy::Skip)
             .on_click(cx.listener(|this, _, _, cx| { this.policy = ConflictPolicy::Skip; cx.notify(); }));
 
-        let bottom = div().w_full().bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().p_4()
+        let bottom = div().w_full().flex_none().bg(rgb(SHEET)).border_1().border_color(rgb(RULE)).rounded_md().px(px(16.)).py(px(12.))
+            .flex().flex_col().gap_2()
             .child(
-                div().flex().flex_wrap().items_center().gap_2()
-                    .child(body_text("已经有过的字怎么办？"))
-                    .child(keep_btn).child(over_btn).child(skip_btn)
-                    .child(primary_btn("btn-commit-import", "收进字库", self.busy || includable == 0)
+                div().flex().flex_wrap().items_center().justify_between().gap_3()
+                    .child(
+                        div().flex().flex_wrap().items_center().gap_2()
+                            .child(body_text("已经有过的字怎么办？"))
+                            .child(keep_btn).child(over_btn).child(skip_btn),
+                    )
+                    .child(primary_btn("btn-commit-import", "收进字库", self.busy || includable == 0).flex_none()
                         .on_click(cx.listener(|this, _, _, cx| this.commit_import(cx)))),
-            );
+            )
+            .when(includable == 0, |d| {
+                let tip = if self.project.is_some() {
+                    "还没有可收进库的页面：先把扫描 PDF 拖进上面区域并核对好，右下角「收进字库」就会亮起。"
+                } else {
+                    "先点右上角打开一个项目，再导入扫描 PDF 收进字库。"
+                };
+                d.child(muted_text(tip))
+            });
 
-        div().size_full().flex().flex_col().gap_4().p(px(24.)).child(top).child(body).child(bottom).into_any_element()
+        div().size_full().flex().flex_col().gap_3().p(px(20.))
+            .child(top)
+            .child(body).child(bottom).into_any_element()
     }
 }
 

@@ -106,7 +106,12 @@ async fn end_to_end_project_print_import_conflict_and_export(cx: &mut TestAppCon
 
     // 1) 用户在起始页指定了保存位置后新建项目：必须建在指定目录下，绝不写到真实 ~/手写字体工坊
     on_window(&handle, cx, |window, app| {
-        view.update(app, |this, _| { this.save_dir = custom_root.clone(); });
+        view.update(app, |this, _| {
+            this.save_dir = custom_root.clone();
+            this.recent_store_path = tmp.path().join("recent_projects.json");
+        });
+        window.render_frame(app);
+        window.click("btn-top-new-project", app);
         window.render_frame(app);
         window.click("btn-create-small", app);
         window.render_frame(app);

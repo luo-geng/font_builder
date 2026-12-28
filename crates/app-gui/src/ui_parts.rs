@@ -66,3 +66,20 @@ pub fn paper_panel() -> Div {
         .rounded_md()
         .p(px(20.))
 }
+
+/// 左侧栏四步导航下方的「这一步怎么做」小栏目：细横线分隔，3 条一行式短动作句。
+/// 放在侧栏大块空白区，不占主内容高度；只教点哪里，不打勾不记进度（遵守「无书写进度概念」）。
+pub fn sidebar_steps(steps: [&'static str; 3]) -> Div {
+    let rows = steps.into_iter().enumerate().fold(div().flex().flex_col().gap_1(), |acc, (i, text)| {
+        acc.child(
+            div().w_full().flex().items_baseline().gap_1()
+                .child(div().w(px(12.)).flex_none().text_size(px(12.)).text_color(rgb(PINE)).font_weight(FontWeight::MEDIUM).child(format!("{}", i + 1)))
+                .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().text_size(px(12.)).text_color(rgb(INK)).child(text)),
+        )
+    });
+    div()
+        .w_full().pt(px(10.)).border_t_1().border_color(rgb(RULE))
+        .flex().flex_col().gap_2()
+        .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("这一步怎么做"))
+        .child(rows)
+}

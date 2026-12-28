@@ -1,4 +1,5 @@
 ﻿# 统一的 Windows 打包脚本：调用 NSIS 生成安装器 setup.exe（不打 .zip；默认管理员 UAC 安装到 C:\Program Files，所有用户可用）。
+# 编码铁律：本文件必须存为 UTF-8 with BOM + LF 换行——Windows PowerShell 5.1 无 BOM 会把中文注释/字符串按系统 ANSI 读成乱码导致解析失败。
 # 用法（PowerShell）：-Version 省略或传 auto 时自动取根目录 Cargo.toml 的版本
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_windows.ps1
 # 前置依赖：先执行 cargo build --release -p app-gui --bin handwriting-font-studio，并安装 NSIS（winget install NSIS.NSIS）。

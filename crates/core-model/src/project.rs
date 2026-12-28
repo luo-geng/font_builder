@@ -100,6 +100,27 @@ impl Project {
         atomic_write_json(&self.root.join(PROJECT_META_FILE), &self.meta).map_err(|e| e.to_string())
     }
 
+    /// 修改项目的中英文名称：先在克隆体上改好并原子写 `project.json`，成功才返回新的 `Project`（失败时磁盘与内存原对象都不变）。
+    /// 规则与 `Project::create` 一致：两边至少填一个、单边为空用另一边补齐，`ps_name` 由新英文名清洗生成（不叠加 `-Regular`）。
+    /// 刻意**不改 `project_id`**：已印字帖 QR 里的 `proj8` 与 `template_map.json` 都绑 `project_id`，改名后历史字帖照常能收。
+    pub fn update_names(&self, family_zh: &str, family_en: &str) -> Result<Self, String> {
+        let zh = family_zh.trim();
+        let en = family_en.trim();
+        if zh.is_empty() && en.is_empty() {
+            return Err("中文名称和英文名称至少填一个。".into());
+        }
+        let family_en = if en.is_empty() { zh.to_string() } else { en.to_string() };
+        let family_zh = if zh.is_empty() { family_en.clone() } else { zh.to_string() };
+        let ps_name = sanitize_ps_name(&family_en);
+
+        let mut next = self.clone();
+        next.meta.family_zh = family_zh;
+        next.meta.family_en = family_en;
+        next.meta.ps_name = ps_name;
+        next.save_meta()?;
+        Ok(next)
+    }
+
     /// 读取项目的 Kerning 微调表：老项目主文件与备份都不存在时返回默认空表；
     /// 主文件缺失或损坏但 .bak 存在时自动回退 .bak（read_json 内置）；两者都损坏时返回 Err，绝不静默返回空表覆写备份。
     pub fn load_kerning(&self) -> Result<crate::KerningData, String> {

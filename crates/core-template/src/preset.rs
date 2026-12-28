@@ -64,16 +64,21 @@ pub struct Preset {
 }
 
 /// 固定全局页面布局常量（mm）。
+/// 四角定位块边长与外缘距纸边距离：12mm 避开家用激光/喷墨打印机四周约 5–10mm 的物理不可打印区；
+/// 且定位块与书写框黑线之间留净距，保证定位连通域不会被框线粘连、切格时不会被误认成手迹。
 pub const MARKER_SIZE_MM: f64 = 8.0;
 pub const MARKER_EDGE_INSET_MM: f64 = 12.0;
+/// 书写网格活动区：与页眉定位块/页眉说明、页脚二维码之间都留净距（净距由模板单测断言）。
 pub const GRID_X_MIN_MM: f64 = 22.0;
 pub const GRID_X_MAX_MM: f64 = 188.0;
 pub const GRID_Y_TOP_MM: f64 = 24.0;
 pub const GRID_Y_BOTTOM_MM: f64 = 258.0;
+/// 切格内缩比例（框边长 5.5%）：切格按纠偏后的固定几何内缩，不读虚线；内缩避开 0.35mm 黑外框与线宽晕染，防外框混进笔画。
 pub const INNER_INSET_FRAC: f64 = 0.055;
 pub const BOX_BORDER_MM: f64 = 0.35;
 
-/// 基础线距方格顶边的比例（用户坐在格子里的基线位置）。
+/// 落笔基线在方框高度方向的位置（距框顶 76%，不是框底）：基线下方预留 24% 给 g/y 等字母下伸与标点尾部，
+/// 字体映射时基线精确对应 `y_em = 0`、格底对应负值下伸区，保留写大写小相对关系。
 pub const BASELINE_FRAC_IN_BOX: f64 = 0.76;
 /// 提示字共享基线在框顶上方的高度占提示条高度 `header_h_mm` 的比例（0.30 时硬笔为 1.8mm）。
 pub const PROMPT_BASELINE_ABOVE_BOX_FRAC: f64 = 0.30;
@@ -99,11 +104,15 @@ pub const BRUSH_A4: Preset = Preset {
     id: BRUSH_A4_ID, code: "B1", label_zh: "毛笔格", cols: 4, rows: 5,
     header_h_mm: 8.0, row_gap_mm: 3.5, col_gap_mm: 3.2, prompt_em_mm: 6.0,
 };
+/// 补字格预设（5×6=30 格）：已退出界面纸样选择（补字统一用硬笔格，空格扫描自动跳过无需专用小纸），
+/// 但**必须保留在 `all_presets()` 与 `get_preset` 里**——扫描入库按 `template_map.json` 的 `preset_id` 查几何，
+/// 用户已打印的 `patch_a4` 字帖还要靠它正常识别切格。
 pub const PATCH_A4: Preset = Preset {
     id: PATCH_A4_ID, code: "P1", label_zh: "补字格", cols: 5, rows: 6,
     header_h_mm: 7.0, row_gap_mm: 3.2, col_gap_mm: 3.0, prompt_em_mm: 5.0,
 };
 
+/// 全部已知预设（含仅用于兼容旧纸入库的 PATCH_A4）；界面可选纸样列表见 app-gui `page_print.rs` 的 `render_preset_cards_row`（`[PEN_A4, BRUSH_A4]`）。
 pub fn all_presets() -> [Preset; 3] { [PEN_A4, BRUSH_A4, PATCH_A4] }
 
 pub fn get_preset(id: &str) -> Option<Preset> {
